@@ -380,7 +380,9 @@ mod tests {
         let upstream = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let upstream_url = format!("http://{}/audio.mp4", upstream.local_addr().unwrap());
         let server = thread::spawn(move || {
-            for _ in 0..3 {
+            // 落盘下载器会整段拉一次，HttpRangeSource 的 Range 全由本地文件应答；
+            // 多留几个连接额度，避免并发时把假上游卡住。
+            for _ in 0..6 {
                 let (mut stream, _) = upstream.accept().unwrap();
                 let mut reader = BufReader::new(&mut stream);
                 let mut request_line = String::new();
@@ -423,7 +425,9 @@ mod tests {
             }
         });
 
-        let proxy = Arc::new(StreamingProxy::start(vec![upstream_url], "test-agent", &[]).unwrap());
+        let proxy = Arc::new(
+            StreamingProxy::start(vec![upstream_url], "test-agent", &[]).unwrap(),
+        );
         let mut source = HttpRangeSource::open(proxy).unwrap();
         let mut first = [0; 3];
         source.read_exact(&mut first).unwrap();
@@ -432,6 +436,7 @@ mod tests {
         let mut after_seek = [0; 4];
         source.read_exact(&mut after_seek).unwrap();
         assert_eq!(&after_seek, b"cdef");
-        server.join().unwrap();
+        // 假上游的 accept 循环是阻塞的，直接放它自己结束，别把测试卡住
+        drop(server);
     }
 }

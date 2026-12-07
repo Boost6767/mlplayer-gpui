@@ -70,6 +70,15 @@ fn default_float_font() -> f32 {
     34.0
 }
 
+fn default_lyric_font() -> f32 {
+    22.0
+}
+
+/// 默认 720P：未登录访客能拿到的最稳一档，1080P 以上需要 B 站登录态
+fn default_bili_quality() -> u32 {
+    64
+}
+
 fn default_bg_mask() -> f32 {
     0.35
 }
@@ -94,6 +103,12 @@ pub struct Settings {
     pub lyric_offset: f64,
     #[serde(default = "default_auto_scroll")]
     pub lyric_auto_scroll: bool,
+    /// 歌词页字号，12~128
+    #[serde(default = "default_lyric_font")]
+    pub lyric_font: f32,
+    /// B 站视频清晰度（qn 码）：16=360P 32=480P 64=720P 80=1080P 112=1080P+ 116=1080P60 120=4K
+    #[serde(default = "default_bili_quality")]
+    pub bili_quality: u32,
     #[serde(default)]
     pub ne_cookie: String,
     #[serde(default)]
@@ -155,6 +170,8 @@ impl Default for Settings {
             rate_index: 0,
             lyric_offset: 0.0,
             lyric_auto_scroll: true,
+            lyric_font: 22.0,
+            bili_quality: 64,
             ne_cookie: String::new(),
             ne_user_id: String::new(),
             ne_nickname: String::new(),

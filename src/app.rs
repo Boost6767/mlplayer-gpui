@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use chrono::{Datelike, TimeZone, Timelike};
@@ -53,6 +53,16 @@ enum PlayMode {
     Sequential,
     Shuffle,
 }
+
+/// 歌词自动滚动的逐帧逼近参数：每帧 16ms，时间常数越小追得越紧。
+const LYRIC_SCROLL_FRAME_MS: u64 = 16;
+const LYRIC_SCROLL_TAU: f32 = 0.075;
+/// 一帧最多追多少进度，避免首帧跳变太猛
+const LYRIC_SCROLL_MAX_STEP: f32 = 0.28;
+/// 一帧内认为“已经对中”的误差
+const LYRIC_SCROLL_SNAP_PX: f32 = 0.35;
+/// 一次居中最多追多少帧（约 1.4s），够覆盖行高回流后的二次校正
+const LYRIC_SCROLL_MAX_FRAMES: u32 = 88;
 
 impl PlayMode {
     fn from_u8(value: u8) -> Self {
@@ -106,6 +116,10 @@ const APP_ICON: &str = "icon.png";
 
 const EQ_BANDS: usize = 10;
 const EQ_LABELS: [&str; EQ_BANDS] = ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
+const LYRIC_SCROLL_PADDING_ROWS: usize = 16;
+/// 歌词字号范围：上下限都放开，方便大屏或投屏用超大字号。
+const LYRIC_FONT_MIN: f32 = 12.0;
+const LYRIC_FONT_MAX: f32 = 128.0;
 
 fn eq_from_vec(vec: &[f32]) -> [f32; EQ_BANDS] {
     let mut arr = [0.0f32; EQ_BANDS];
@@ -368,6 +382,82 @@ fn palette(index: usize) -> Palette {
     }
 }
 
+/// 歌词高亮用的线性混色：t=0 取 from，t=1 取 to。
+fn mix_color(from: Rgba, to: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0.0, 1.0);
+    Rgba {
+        r: from.r + (to.r - from.r) * t,
+        g: from.g + (to.g - from.g) * t,
+        b: from.b + (to.b - from.b) * t,
+        a: from.a + (to.a - from.a) * t,
+    }
+}
+
+/// 平滑插值，两端导数为 0，高亮推进时才不会有生硬的起停。
+fn smoothstep01(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+fn has_cjk(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF
+    )
+}
+
+/// 把一行歌词切成可以逐块点亮的片段，并按字宽比例分配时间。
+///
+/// - 中日韩字符逐字切，方便做「逐字擦亮」；
+/// - 英文按单词切，保证 `flex_wrap` 换行只发生在词与词之间；
+/// - 空白单独成块，标点粘在前一个块上，避免行首出现孤零零的逗号。
+fn lyric_tokens(text: &str, start: f64, duration: f64) -> Vec<(String, f64, f64)> {
+    let mut parts: Vec<String> = Vec::new();
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            parts.push(ch.to_string());
+            continue;
+        }
+        if has_cjk(ch) {
+            parts.push(ch.to_string());
+        } else if ch.is_ascii_alphanumeric() {
+            match parts.last_mut() {
+                Some(last)
+                    if last
+                        .chars()
+                        .last()
+                        .is_some_and(|c| c.is_ascii_alphanumeric()) =>
+                {
+                    last.push(ch)
+                }
+                _ => parts.push(ch.to_string()),
+            }
+        } else {
+            match parts.last_mut() {
+                Some(last) => last.push(ch),
+                None => parts.push(ch.to_string()),
+            }
+        }
+    }
+
+    let total: f64 = parts
+        .iter()
+        .map(|part| part.chars().count().max(1) as f64)
+        .sum::<f64>()
+        .max(1.0);
+    let mut acc = 0.0;
+    parts
+        .into_iter()
+        .map(|part| {
+            let weight = part.chars().count().max(1) as f64;
+            let from = start + duration * (acc / total);
+            acc += weight;
+            let to = start + duration * (acc / total);
+            (part, from, to)
+        })
+        .collect()
+}
+
 /// 统一的线性图标，尺寸与颜色都走设计令牌。
 fn glyph(name: IconName, size: f32, color: Rgba) -> AnyElement {
     Icon::default()
@@ -473,8 +563,11 @@ pub struct AppView {
     ne_account_error: String,
     media_key: Option<String>,
     media_playing: bool,
+    /// 播放页歌词列表的滚动句柄
     lyric_scroll: ScrollHandle,
     last_active_line: Option<usize>,
+    /// 每次发起居中都会自增，异步动画靠它判断自己是否已经过期
+    lyric_scroll_generation: u64,
     eq_open: bool,
     quality_menu: bool,
     queue_open: bool,
@@ -501,6 +594,26 @@ pub struct AppView {
     /// 当前正在显示的那一帧。换帧时必须先把它从 sprite atlas 里摘掉，
     /// 否则每帧 3.5MB 的纹理只增不减（gpui 不会自动回收）。
     video_shown: Option<std::sync::Arc<RenderImage>>,
+    /// 视频源留一份，画面卡死时可以据此重开一路解码器（声音不用重来）。
+    video_source: Option<crate::video::VideoSource>,
+    /// 最近一次换帧的时刻和当时的播放位置：用来判断画面是不是卡住了。
+    video_frame_at: Instant,
+    video_frame_pos: f64,
+    /// 自动重接画面的次数，连续接不上就别再折腾了。
+    video_restarts: u32,
+    /// 两次重接之间的冷却，防止抖动式重开
+    video_restart_guard: Option<Instant>,
+    /// 正在重接画面（只在画面上闪一条临时提示，接上新帧就消失）
+    video_recovering: bool,
+    /// 显示时钟的锚点：播放位置 + 观察时刻，用来在两次位置更新之间外推
+    video_clock_base: f64,
+    video_clock_at: Instant,
+    /// 视频页调试信息（F9 开关）：预读水位、领先秒数
+    video_stats: bool,
+    /// 当前画面实际拿到的清晰度（qn 码），B 站可能降级，所以和设置分开存
+    video_quality_actual: u32,
+    /// 清晰度菜单是否展开
+    video_quality_open: bool,
     video_scrubbing: bool,
     video_scrub: f64,
     video_volume_dragging: bool,
@@ -685,6 +798,7 @@ impl AppView {
             }),
         );
         let (cloud_tx, cloud_rx) = mpsc::channel();
+        let lyric_font = data.settings.lyric_font.clamp(LYRIC_FONT_MIN, LYRIC_FONT_MAX);
         let mut view = Self {
             page: Page::Home,
             data,
@@ -721,7 +835,7 @@ impl AppView {
             discover_tab: 0,
             settings_tab: 0,
             batch_mode: false,
-            lyric_font: 22.0,
+            lyric_font,
             rate_index,
             quality: 0,
             last_volume: volume,
@@ -761,6 +875,7 @@ impl AppView {
             media_playing: false,
             lyric_scroll: ScrollHandle::new(),
             last_active_line: None,
+            lyric_scroll_generation: 0,
             eq_open: false,
             quality_menu: false,
             queue_open: false,
@@ -778,6 +893,17 @@ impl AppView {
             video_loading: false,
             video_error: String::new(),
             video_shown: None,
+            video_source: None,
+            video_frame_at: Instant::now(),
+            video_frame_pos: 0.0,
+            video_restarts: 0,
+            video_restart_guard: None,
+            video_recovering: false,
+            video_clock_base: 0.0,
+            video_clock_at: Instant::now(),
+            video_stats: false,
+            video_quality_actual: 64,
+            video_quality_open: false,
             video_scrubbing: false,
             video_scrub: 0.0,
             video_volume_dragging: false,
@@ -803,6 +929,7 @@ impl AppView {
         crate::float_lyric::set_locked(view.data.settings.float_locked);
         crate::float_lyric::set_font(view.data.settings.float_font);
         view.start_ticker(window, cx);
+        view.start_lyric_pulse(window, cx);
         view.apply_hotkeys(cx);
         if !view.data.settings.ne_cookie.trim().is_empty() {
             let cookie = view.data.settings.ne_cookie.clone();
@@ -940,13 +1067,13 @@ impl AppView {
             }
         }
         // 歌词页自动滚动：活跃行变化时滚动到对应条目。
-        if matches!(self.page, Page::Player | Page::BiliVideo)
+        if self.page == Page::Player
             && self.lyrics.synced
             && self.data.settings.lyric_auto_scroll
         {
             if let Some(active) = self.lyrics.index_at(self.lyric_clock()) {
                 if self.last_active_line != Some(active) {
-                    if self.center_lyric_line(active) {
+                    if self.center_lyric_line(active, cx) {
                         self.last_active_line = Some(active);
                     } else {
                         self.last_active_line = None;
@@ -955,6 +1082,7 @@ impl AppView {
             }
         } else {
             self.last_active_line = None;
+            self.cancel_lyric_scroll_animation();
         }
         self.sync_float_lyric();
         if changed {
@@ -965,6 +1093,7 @@ impl AppView {
     fn set_page(&mut self, page: Page, cx: &mut Context<Self>) {
         if self.page != page {
             self.last_active_line = None;
+            self.cancel_lyric_scroll_animation();
         }
         // 离开视频页就关掉解码线程，画面不再占用内存
         if page != Page::BiliVideo && self.page == Page::BiliVideo {
@@ -1372,7 +1501,11 @@ impl AppView {
                             this.data.settings.library_folder = library;
                             this.data.settings.search_history = history;
                             this.data.save();
-                            this.lyric_font = 22.0;
+                            this.lyric_font = this
+                                .data
+                                .settings
+                                .lyric_font
+                                .clamp(LYRIC_FONT_MIN, LYRIC_FONT_MAX);
                             this.audio.set_volume(this.data.settings.volume);
                             this.audio.set_fade(this.data.settings.fade);
                             this.status = "配置已导入".to_string();
@@ -1426,6 +1559,7 @@ impl AppView {
         self.current_key = Some(key.clone());
         self.lyrics = Lyrics::parse(&song.lyric);
         self.last_active_line = None;
+        self.cancel_lyric_scroll_animation();
         self.lyric_words.clear();
         self.lyric_ttml = false;
         self.position = 0.0;
@@ -1951,6 +2085,7 @@ impl AppView {
                             self.pending_cloud_key = None;
                             self.lyrics = Lyrics::parse(&resolved.lyric);
                             self.last_active_line = None;
+                            self.cancel_lyric_scroll_animation();
                             // 如果有逐字 YRC，把解析好的 words 挂到对应 LyricLine 上
                             if resolved.ttml && !resolved.ttml_words.is_empty() {
                                 attach_words_to_lines(&mut self.lyrics.lines, &resolved.ttml_words);
@@ -1984,16 +2119,14 @@ impl AppView {
                         if waiting {
                             self.video_loading = false;
                             self.video_error.clear();
+                            self.video_quality_actual = file.quality;
                             if file.duration > 0.0 {
                                 self.duration = file.duration;
                             }
                             if self.video_resume {
                                 // 声音一直在放，只把画面接回来；位置由音频时钟带着走。
                                 self.video_resume = false;
-                                self.video = Some(crate::video::VideoSession::open(
-                                    file.source,
-                                    self.audio.state(),
-                                ));
+                                self.attach_video(file.source.clone());
                                 self.status.clear();
                                 changed = true;
                                 continue;
@@ -2016,10 +2149,7 @@ impl AppView {
                                     }
                                 }
                             }
-                            self.video = Some(crate::video::VideoSession::open(
-                                file.source,
-                                self.audio.state(),
-                            ));
+                            self.attach_video(file.source.clone());
                             changed = true;
                         }
                     }
@@ -2042,6 +2172,7 @@ impl AppView {
                             Ok(raw) if !raw.trim().is_empty() => {
                                 self.lyrics = Lyrics::parse(&raw);
                                 self.last_active_line = None;
+                                self.cancel_lyric_scroll_animation();
                                 if let Some(song) = self
                                     .cloud_songs
                                     .iter_mut()
@@ -2432,26 +2563,297 @@ impl AppView {
 
     fn seek_to_lyric(&mut self, index: usize, seconds: f64, cx: &mut Context<Self>) {
         self.seek_to(seconds, cx);
-        self.last_active_line = if self.center_lyric_line(index) {
+        self.last_active_line = if self.center_lyric_line(index, cx) {
             Some(index)
         } else {
             None
         };
     }
 
-    fn center_lyric_line(&self, index: usize) -> bool {
-        let target = index.saturating_add(8);
-        let viewport = self.lyric_scroll.bounds();
-        let Some(line_bounds) = self.lyric_scroll.bounds_for_item(target) else {
-            self.lyric_scroll.scroll_to_item(target);
+    fn center_lyric_line(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        if self.centered_lyric_offset(index).is_none() {
+            // 还没有这一帧的布局（刚切歌、刚进播放页），下一轮 tick 再试。
             return false;
-        };
-        let offset = self.lyric_scroll.offset();
-        let max_offset = self.lyric_scroll.max_offset();
-        let y = (offset.y + viewport.center().y - line_bounds.center().y)
-            .clamp(-max_offset.y, px(0.0));
-        self.lyric_scroll.set_offset(point(offset.x, y));
+        }
+        self.follow_lyric_center(index, cx);
         true
+    }
+
+    /// 列表前后各留几行空白，好让首尾歌词也能滚到中线。
+    /// 字号越大行越高，行数就相应减少，避免超大字号时多出几千像素的空白。
+    fn lyric_padding_rows(&self) -> usize {
+        let line_h = (self.lyric_font + 6.0) * 1.45 + 10.0;
+        ((900.0 / line_h.max(1.0)).ceil() as usize).clamp(6, LYRIC_SCROLL_PADDING_ROWS)
+    }
+
+    /// 第 `index` 行的中线落在列表视口中线时的滚动偏移。
+    ///
+    /// `bounds_for_item` 给的是「未叠加本容器滚动偏移」的内容坐标，
+    /// 因此目标偏移就是 `视口中线 − 行中线`；再加一次当前 offset 会逐行越滚越远。
+    fn centered_lyric_offset(&self, index: usize) -> Option<Pixels> {
+        let item = index.saturating_add(self.lyric_padding_rows());
+        let viewport = self.lyric_scroll.bounds();
+        let line = self.lyric_scroll.bounds_for_item(item)?;
+        let max_offset = self.lyric_scroll.max_offset().y;
+        if viewport.size.height <= px(0.0) || line.size.height <= px(0.0) || max_offset <= px(0.0) {
+            return None;
+        }
+        Some((viewport.center().y - line.center().y).clamp(-max_offset, px(0.0)))
+    }
+
+    /// 逐帧重新测量目标并做指数逼近。
+    ///
+    /// 只算一次不够：活跃行字号比别的行大 6px，换行时整列行高会回流，
+    /// 而测量只能拿到上一帧的布局。这里每帧重新取目标，误差自然收敛到 0；
+    /// 中途切歌、改字号、改窗口大小也会被下一个 tick 重新拉起。
+    fn follow_lyric_center(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.lyric_scroll_generation = self.lyric_scroll_generation.wrapping_add(1);
+        let generation = self.lyric_scroll_generation;
+        // 按 60fps 帧长把时间常数换算成每帧的逼近系数，快而不回弹。
+        let step = (1.0 - (-(LYRIC_SCROLL_FRAME_MS as f32 / 1000.0) / LYRIC_SCROLL_TAU).exp())
+            .min(LYRIC_SCROLL_MAX_STEP);
+
+        cx.spawn(async move |this, cx| {
+            for _ in 0..LYRIC_SCROLL_MAX_FRAMES {
+                cx.background_executor()
+                    .timer(Duration::from_millis(LYRIC_SCROLL_FRAME_MS))
+                    .await;
+
+                let settled = this.update(cx, |this, cx| {
+                    if this.lyric_scroll_generation != generation {
+                        return None;
+                    }
+                    // 布局还没就绪就先等下一帧，下轮 tick 也会再触发一次。
+                    let Some(target) = this.centered_lyric_offset(index) else {
+                        return Some(false);
+                    };
+                    let handle = &this.lyric_scroll;
+                    let current = handle.offset();
+                    let delta = target - current.y;
+                    let y = if f32::from(delta.abs()) <= LYRIC_SCROLL_SNAP_PX {
+                        target
+                    } else {
+                        current.y + delta * step
+                    };
+                    if y != current.y {
+                        handle.set_offset(point(current.x, y));
+                        cx.notify();
+                    }
+                    Some(f32::from((target - y).abs()) <= LYRIC_SCROLL_SNAP_PX)
+                });
+
+                match settled {
+                    Ok(Some(true)) | Ok(None) | Err(_) => break,
+                    Ok(Some(false)) => {}
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 打断正在进行的自动滚动（切页、关闭自动滚动时调用）。
+    fn cancel_lyric_scroll_animation(&mut self) {
+        self.lyric_scroll_generation = self.lyric_scroll_generation.wrapping_add(1);
+    }
+
+    /// 30fps 的歌词时钟。主循环 200ms 一拍，逐字高亮会一跳一跳；
+    /// 这里单独把播放位置追到 33ms，颜色推进才是连续的。
+    /// 视频页用 16ms：画面是按播放位置从预读队列里取的，位置刷新多快画面就能多顺。
+    fn start_lyric_pulse(&self, window: &Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            let mut interval = 33u64;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(interval))
+                    .await;
+                let keep_going = this.update_in(cx, |this, _window, cx| {
+                    interval = if this.page == Page::BiliVideo { 16 } else { 33 };
+                    if !this.playing || this.paused {
+                        return true;
+                    }
+                    if this.page != Page::Player && this.page != Page::BiliVideo {
+                        return true;
+                    }
+                    // 视频页也靠这个脉冲刷新播放位置：画面是按位置从预读队列里取的，
+                    // 位置只跟 200ms 主循环走的话，画面就会被拖成 5fps。
+                    let position = this.audio.snapshot().position;
+                    if (position - this.position).abs() > 0.0005 {
+                        this.position = position;
+                        cx.notify();
+                    }
+                    if this.page != Page::Player {
+                        return true;
+                    }
+                    if this.lyrics.is_empty() || !this.lyrics.synced {
+                        return true;
+                    }
+                    // 换行也在这里触发，比 200ms 主循环更快贴住声音。
+                    if this.data.settings.lyric_auto_scroll {
+                        if let Some(active) = this.lyrics.index_at(this.lyric_clock()) {
+                            if this.last_active_line != Some(active) {
+                                this.last_active_line = Some(active);
+                                this.center_lyric_line(active, cx);
+                            }
+                        }
+                    }
+                    true
+                });
+                if !keep_going.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 一行歌词：离中线越远越淡，活跃行按字/词连续擦亮。
+    /// 所有颜色都从播放时钟推出来，所以随脉冲刷新就是平滑过渡。
+    fn lyric_row(
+        &self,
+        index: usize,
+        active: Option<usize>,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let clock = self.lyric_clock();
+        let line = &self.lyrics.lines[index];
+        let is_active = active == Some(index);
+        let next_time = self
+            .lyrics
+            .lines
+            .get(index + 1)
+            .map(|next| next.time)
+            .unwrap_or(line.time + 4.0);
+
+        // 离活跃行越远越淡，纵向拉开层次。
+        let distance = active
+            .map(|current| (index as i32 - current as i32).unsigned_abs())
+            .unwrap_or(6);
+        let depth = match distance {
+            0 => 1.0,
+            1 => 0.9,
+            2 => 0.72,
+            3 => 0.56,
+            4 => 0.42,
+            _ => 0.32,
+        };
+
+        // hot：这一行还亮着多少。上一行在句末后 0.45s 内渐隐，
+        // 换行时是滑过去的，不是硬切。
+        let hot = if is_active {
+            1.0
+        } else if active.is_some_and(|current| index < current) {
+            (1.0 - (clock - next_time).max(0.0) / 0.45).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let hot = smoothstep01(hot as f32);
+
+        let text_size = if is_active {
+            self.lyric_font + 6.0
+        } else {
+            self.lyric_font
+        };
+        let line_height = if is_active {
+            text_size * 1.45
+        } else {
+            self.lyric_font * 1.4
+        };
+        // idle：这一行没唱到的部分；lit：唱到之后的部分。
+        // 活跃行从「淡白」擦到主题色；刚过去的那一行从亮白滑回暗灰。
+        let (idle, lit) = if is_active {
+            (mix_color(p.muted, p.text, 0.34), p.accent)
+        } else {
+            (p.muted, mix_color(p.muted, p.text, 0.85))
+        };
+        let faded = mix_color(idle, lit, hot);
+
+        let time = (line.time - self.data.settings.lyric_offset).max(0.0);
+        let has_sub = !line.sub.trim().is_empty();
+
+        let body = if is_active {
+            // 逐字/逐词擦亮：有逐字时间戳就用它，纯 LRC 按字宽比例铺时间。
+            let spans: Vec<(String, f64, f64)> = if line.words.is_empty() {
+                let span = (next_time - line.time).max(0.4);
+                let duration = span.min((line.text.chars().count().max(1) as f64 * 0.3).clamp(0.9, 6.5));
+                lyric_tokens(&line.text, line.time, duration)
+            } else {
+                line.words
+                    .iter()
+                    .map(|word| {
+                        let end = if word.end_time > word.time + 0.02 {
+                            word.end_time
+                        } else {
+                            (word.time + 0.2).min(next_time.max(word.time + 0.2))
+                        };
+                        (word.text.clone(), word.time, end)
+                    })
+                    .collect()
+            };
+            let children: Vec<AnyElement> = spans
+                .into_iter()
+                .map(|(text, from, to)| {
+                    let progress = if to > from {
+                        ((clock - from) / (to - from)).clamp(0.0, 1.0)
+                    } else if clock >= from {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    let color = mix_color(idle, lit, smoothstep01(progress as f32));
+                    div()
+                        .text_size(px(text_size))
+                        .font_weight(FontWeight::BOLD)
+                        .line_height(px(line_height))
+                        .text_color(color)
+                        .child(text)
+                        .into_any_element()
+                })
+                .collect();
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .line_height(px(line_height))
+                .children(children)
+        } else {
+            div()
+                .w_full()
+                .text_size(px(text_size))
+                .font_weight(FontWeight::NORMAL)
+                .line_height(px(line_height))
+                .text_color(faded)
+                .child(line.text.clone())
+        };
+
+        let hover_color = p.text;
+        let mut row = div()
+            .id(format!("lyric-line-{}", index))
+            .w_full()
+            .py(px(4.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .opacity(depth)
+            .cursor_pointer()
+            .hover(move |style| style.text_color(hover_color))
+            .on_click(cx.listener(move |this, _, _, cx| this.seek_to_lyric(index, time, cx)))
+            .child(body);
+        if has_sub {
+            let sub_size = (self.lyric_font * 0.8).max(12.0);
+            row = row.child(
+                div()
+                    .w_full()
+                    .text_size(px(sub_size))
+                    .text_color(mix_color(p.muted, p.text, hot * 0.45))
+                    .opacity(0.55 + 0.3 * hot)
+                    .line_height(px(sub_size * 1.35))
+                    .italic()
+                    .child(line.sub.clone()),
+            );
+        }
+        row.into_any_element()
     }
 
     fn toggle_like(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -2730,6 +3132,7 @@ impl AppView {
         self.lyric_words.clear();
         self.lyric_ttml = false;
         self.last_active_line = None;
+        self.cancel_lyric_scroll_animation();
         self.video_title = song.title.clone();
         self.video_author = song.artist.clone();
         self.video_loading = true;
@@ -2749,9 +3152,10 @@ impl AppView {
         let tx = self.cloud_tx.clone();
         let bvid = song.remote_id.clone();
         let video_key = key.clone();
+        let quality = self.data.settings.bili_quality;
         self.cloud_loading += 1;
         std::thread::spawn(move || {
-            let result = crate::bilibili::resolve_video(&bvid);
+            let result = crate::bilibili::resolve_video(&bvid, quality);
             let _ = tx.send(CloudEvent::VideoReady {
                 key: video_key,
                 result,
@@ -2770,13 +3174,17 @@ impl AppView {
 
     fn close_bili_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.video = None;
+        self.video_source = None;
         if let Some(old) = self.video_shown.take() {
             let _ = window.drop_image(old);
         }
         self.video_loading = false;
         self.video_error.clear();
+        self.video_recovering = false;
         self.video_pumping = false;
         self.video_resume = false;
+        self.video_quality_open = false;
+        self.video_quality_actual = 0;
         if self.video_fullscreen {
             window.toggle_fullscreen();
             self.video_fullscreen = false;
@@ -2813,9 +3221,10 @@ impl AppView {
 
         let tx = self.cloud_tx.clone();
         let bvid = song.remote_id.clone();
+        let quality = self.data.settings.bili_quality;
         self.cloud_loading += 1;
         std::thread::spawn(move || {
-            let result = crate::bilibili::resolve_video(&bvid);
+            let result = crate::bilibili::resolve_video(&bvid, quality);
             let _ = tx.send(CloudEvent::VideoReady { key, result });
         });
         cx.notify();
@@ -2829,6 +3238,54 @@ impl AppView {
         let target = (self.position + delta).clamp(0.0, self.duration.max(0.1));
         self.position = target;
         self.audio.seek(target);
+        self.video_frame_at = Instant::now();
+        self.video_frame_pos = target;
+        self.video_restarts = 0;
+        cx.notify();
+    }
+
+    /// 切换清晰度：只重取画面，声音和播放位置都不动。
+    fn set_bili_quality(&mut self, quality: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.video_quality_open = false;
+        if self.data.settings.bili_quality == quality {
+            cx.notify();
+            return;
+        }
+        self.data.settings.bili_quality = quality;
+        self.data.save();
+        let Some(key) = self.current_key.clone() else {
+            cx.notify();
+            return;
+        };
+        let Some(song) = self.song_by_key(&key).cloned() else {
+            cx.notify();
+            return;
+        };
+        // 不在视频页就先只记住设置，下次进视频页自然按新档位取流
+        if self.page != Page::BiliVideo || !song.path.starts_with("bilibili://") {
+            cx.notify();
+            return;
+        }
+        self.video = None;
+        if let Some(old) = self.video_shown.take() {
+            let _ = window.drop_image(old);
+        }
+        self.video_loading = true;
+        self.video_error.clear();
+        self.video_recovering = false;
+        // 声音照旧，只把画面接到新清晰度上
+        self.video_resume = true;
+        self.cloud_loading += 1;
+        self.status = format!(
+            "正在切换到 {}…",
+            crate::bilibili::quality_label(quality)
+        );
+        let tx = self.cloud_tx.clone();
+        let bvid = song.remote_id.clone();
+        std::thread::spawn(move || {
+            let result = crate::bilibili::resolve_video(&bvid, quality);
+            let _ = tx.send(CloudEvent::VideoReady { key, result });
+        });
         cx.notify();
     }
 
@@ -2857,29 +3314,116 @@ impl AppView {
             }
             self.video_scrubbing = false;
             self.video_volume_dragging = false;
+            self.video_recovering = false;
             return;
         }
-        if let Some(video) = &self.video {
-            let error = video.error();
-            if !error.is_empty() && self.video_error != error {
-                self.video_error = error;
-            }
-            // 每帧换一张 RenderImage，旧的要主动从图集里摘掉，否则显存/内存一路涨。
-            if let Some(frame) = video.frame() {
-                let fresh = self
-                    .video_shown
-                    .as_ref()
-                    .map(|shown| shown.id != frame.id)
-                    .unwrap_or(true);
-                if fresh {
-                    if let Some(old) = self.video_shown.replace(frame) {
-                        let _ = window.drop_image(old);
-                    }
+        // 显示时钟：播放位置每 16~40ms 才跳一格，直接拿它去取帧，画面会按格顿。
+        // 两次更新之间用本地时间外推（最多领先 60ms），取帧才连得上。
+        let now = Instant::now();
+        if (self.position - self.video_clock_base).abs() > 0.0005 {
+            self.video_clock_base = self.position;
+            self.video_clock_at = now;
+        }
+        let clock = if self.playing && !self.paused && !self.video_scrubbing {
+            (self.video_clock_base + self.video_clock_at.elapsed().as_secs_f64())
+                .min(self.position + 0.06)
+        } else {
+            self.position
+        };
+        let (error, alive, frame) = match self.video.as_ref() {
+            // 预读队列里取「当前播放位置该显示的那一帧」，而不是拿队首——
+            // 解码线程是往前跑着预读的，直接取最新一帧会让画面跑到声音前面。
+            Some(video) => (video.error(), video.alive(), video.frame_at(clock)),
+            None => (String::new(), false, None),
+        };
+        if !error.is_empty() && self.video_error != error {
+            self.video_error = error;
+        }
+        // 每帧换一张 RenderImage，旧的要主动从图集里摘掉，否则显存/内存一路涨。
+        if let Some(frame) = frame {
+            let fresh = self
+                .video_shown
+                .as_ref()
+                .map(|shown| shown.id != frame.id)
+                .unwrap_or(true);
+            if fresh {
+                if let Some(old) = self.video_shown.replace(frame) {
+                    let _ = window.drop_image(old);
                 }
+                self.video_frame_at = Instant::now();
+                self.video_frame_pos = self.position;
+                // 新画面出来了，说明这一路读者是好的，重试次数清零
+                self.video_restarts = 0;
+                self.video_recovering = false;
+                // 有帧在出就说明解码是好的，之前的报错（比如半路中断）不再成立
+                self.video_error.clear();
+            }
+        }
+        // 卡死自愈：时钟早跑过去一大截，画面却一直不换；或者解码线程干脆已经退出。
+        // 这两种情况下声音都照旧在放，所以重开一路画面即可，不用重新缓冲音频。
+        let near_end = self.duration > 0.0 && self.position > self.duration - 3.0;
+        if self.video.is_some()
+            && self.playing
+            && !self.paused
+            && !self.video_scrubbing
+            && !near_end
+            && self.video_restarts < 3
+        {
+            // 注意：必须先有过一帧才判卡顿。首帧要等 MF 初始化 + 缓冲，
+            // 这段时间音频早跑出去几秒了，不加这个条件会在片头就误判成「卡住」。
+            // 阈值也要留足：解码线程自己会在 3 秒时先做原地重对齐，
+            // 这里只在「连重对齐都救不回来」时才换会话，避免打断正常缓冲。
+            let stalled = self.video_shown.is_some()
+                && self.video_frame_at.elapsed() > Duration::from_millis(4500)
+                && self.position - self.video_frame_pos > 2.0;
+            if stalled || (!alive && self.video_shown.is_some()) {
+                self.restart_video(cx);
+            }
+        }
+        // 三次都没接回来就别一直挂着「重新接流中…」，说清楚并给个可行操作
+        if self.video_recovering && self.video_restarts >= 3 {
+            self.video_recovering = false;
+            if self.video_error.is_empty() {
+                self.video_error = "画面接不回来了，拖动进度条可以重试".to_string();
             }
         }
         cx.notify();
         cx.on_next_frame(window, |this, window, cx| this.pump_video(window, cx));
+    }
+
+    /// 挂上一路画面解码器。声音已经在放时也可以中途接回来，位置由音频时钟带着走。
+    fn attach_video(&mut self, source: crate::video::VideoSource) {
+        self.video_source = Some(source.clone());
+        self.video = Some(crate::video::VideoSession::open(source, self.audio.state()));
+        self.video_error.clear();
+        self.video_frame_at = Instant::now();
+        self.video_frame_pos = self.position;
+        self.video_restarts = 0;
+        self.video_recovering = false;
+    }
+
+    /// 画面卡住时重开一路解码器：只重解码画面，声音接着放。
+    ///
+    /// 这里不写 `status`——那是一行常驻文字，写进去之后正常播放也不会被清掉，
+    /// 用户会以为一直卡着。改成画面上的临时提示，接到新帧就消失。
+    fn restart_video(&mut self, cx: &mut Context<Self>) {
+        let Some(source) = self.video_source.clone() else {
+            return;
+        };
+        // 同一段时间里只重开一次，避免「接不上—立刻再重开」的抖动
+        if self
+            .video_restart_guard
+            .map(|at| at.elapsed() < Duration::from_secs(3))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        self.video_restart_guard = Some(Instant::now());
+        let attempts = self.video_restarts.wrapping_add(1);
+        self.attach_video(source);
+        self.video_restarts = attempts;
+        self.video_recovering = true;
+        cx.notify();
     }
 
     /// 视频页底部的进度条 / 音量条（自绘）。
@@ -3044,6 +3588,19 @@ impl AppView {
         let target = self.video_scrub.clamp(0.0, self.duration.max(0.0));
         self.position = target;
         self.audio.seek(target);
+        // 按新位置重新计数，免得刚拖完就被判成「画面卡住」
+        self.video_frame_at = Instant::now();
+        self.video_frame_pos = target;
+        self.video_restarts = 0;
+        // 上一路解码线程要是已经崩了，拖动进度条正好是重试的机会
+        if self
+            .video
+            .as_ref()
+            .map(|video| !video.alive())
+            .unwrap_or(false)
+        {
+            self.restart_video(cx);
+        }
         cx.notify();
     }
 
@@ -3105,7 +3662,18 @@ impl AppView {
     }
 
     fn set_lyric_font(&mut self, delta: f32, cx: &mut Context<Self>) {
-        self.lyric_font = (self.lyric_font + delta).clamp(16.0, 40.0);
+        // 步长随字号放大：从 22 一路点到 128 不用按几十下。
+        let direction = if delta < 0.0 { -1.0 } else { 1.0 };
+        let step = (self.lyric_font * 0.06).clamp(1.0, 8.0);
+        let next = (self.lyric_font + direction * step).clamp(LYRIC_FONT_MIN, LYRIC_FONT_MAX);
+        if (next - self.lyric_font).abs() < 0.01 {
+            return;
+        }
+        self.lyric_font = next;
+        self.data.settings.lyric_font = next;
+        self.data.save();
+        // 字号变了整列行高都会变，重新对中当前行。
+        self.last_active_line = None;
         cx.notify();
     }
 
@@ -7379,6 +7947,12 @@ impl AppView {
     /// B 站视频页：黑底大画面 + 一条控件栏，操作对齐系统自带播放器。
     fn render_bili_video(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(self.data.settings.accent);
+        // 实际档位优先：请求 4K 但账号只给 720P 时，按钮上要显示真实值
+        let quality_now = if self.video_quality_actual > 0 {
+            self.video_quality_actual
+        } else {
+            self.data.settings.bili_quality
+        };
         let time = if self.video_scrubbing {
             self.video_scrub
         } else {
@@ -7411,6 +7985,82 @@ impl AppView {
                 .child(text)
                 .into_any_element()
         };
+
+        // 画面还留着最后一帧、解码线程却已经停了时，也要把原因显示出来，
+        // 否则用户只能看到「画面卡住、声音正常」，完全不知道发生了什么。
+        // 重接画面只闪一条很轻的临时提示，接到新帧就自动消失。
+        let pill = |message: String, color: Rgba, border: Rgba| -> AnyElement {
+            div()
+                .absolute()
+                .left(px(0.0))
+                .right(px(0.0))
+                .top(px(72.0))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .max_w(px(560.0))
+                        .rounded(px(10.0))
+                        .border_1()
+                        .border_color(border)
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .bg(rgba(0x2A0A0FE6))
+                        .text_size(px(12.0))
+                        .text_color(color)
+                        .child(message),
+                )
+                .into_any_element()
+        };
+        let notice = if !self.video_error.is_empty() {
+            Some(pill(self.video_error.clone(), p.like, rgba(0xFF6B8126)))
+        } else if self.video_recovering {
+            Some(pill(
+                "画面重新接流中…".to_string(),
+                p.muted,
+                rgba(0xFFFFFF1A),
+            ))
+        } else {
+            None
+        };
+
+        // F9 打开的诊断信息：卡顿时看「预读几帧、领先多少」就能判断是网络断粮
+        // 还是显示端的问题。
+        let stats = self.video_stats.then(|| {
+            let (queued, tail) = self
+                .video
+                .as_ref()
+                .map(|video| video.stats())
+                .unwrap_or((0, None));
+            let ahead = tail.map(|timestamp| timestamp - self.position).unwrap_or(0.0);
+            // 代理侧的水位：请求数多说明解码器在反复问上游，已传字节跟上不上进度
+            let proxy = match self.video_source.as_ref() {
+                Some(crate::video::VideoSource::Stream(proxy)) => {
+                    let (connections, requests, bytes) = proxy.counters();
+                    format!(
+                        " · 已传 {:.1}MB · 网络 {:.1}MB · 请求 {} · 连接 {}",
+                        bytes as f64 / (1024.0 * 1024.0),
+                        proxy.buffered() as f64 / (1024.0 * 1024.0),
+                        requests,
+                        connections
+                    )
+                }
+                _ => String::new(),
+            };
+            div()
+                .absolute()
+                .left(px(20.0))
+                .bottom(px(76.0))
+                .text_size(px(10.0))
+                .text_color(p.muted)
+                .child(format!(
+                    "预读 {queued} 帧 · 领先 {ahead:.2}s · 位置 {:.2}s · 重接 {} 次 · {}{proxy}",
+                    self.position,
+                    self.video_restarts,
+                    crate::bilibili::quality_label(quality_now)
+                ))
+                .into_any_element()
+        });
 
         let control = |id: String,
                        content: AnyElement,
@@ -7476,6 +8126,13 @@ impl AppView {
                             }),
                     ),
             );
+
+        // 实际档位优先：请求 4K 但账号只给 720P 时，按钮上要显示真实值
+        let quality_now = if self.video_quality_actual > 0 {
+            self.video_quality_actual
+        } else {
+            self.data.settings.bili_quality
+        };
 
         let play_icon = if self.playing && !self.paused {
             IconName::Pause
@@ -7597,6 +8254,30 @@ impl AppView {
                             .on_click(cx.listener(|this, _, _, cx| this.cycle_rate(cx)))
                             .child(RATES[self.rate_index].0.to_string()),
                     )
+                    .child(
+                        // 清晰度：胶囊按钮，点开是向上弹的档位菜单
+                        div()
+                            .id("video-quality")
+                            .h(px(28.0))
+                            .px(px(9.0))
+                            .rounded(px(8.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .text_color(if self.data.settings.bili_quality != quality_now {
+                                p.accent
+                            } else {
+                                p.soft
+                            })
+                            .hover(move |style| style.bg(rgba(0xFFFFFF1A)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.video_quality_open = !this.video_quality_open;
+                                cx.notify();
+                            }))
+                            .child(crate::bilibili::quality_label(quality_now)),
+                    )
                     .child(control(
                         "video-fullscreen".to_string(),
                         glyph(
@@ -7616,6 +8297,66 @@ impl AppView {
                         }),
                     )),
             );
+
+        // 清晰度菜单：先铺一层全屏透明层（点外面即关），菜单再叠在它上面
+        let quality_backdrop = self.video_quality_open.then(|| {
+            div()
+                .id("quality-backdrop")
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .w_full()
+                .h_full()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.video_quality_open = false;
+                    cx.notify();
+                }))
+                .into_any_element()
+        });
+        let quality_menu = self.video_quality_open.then(|| {
+            let current = self.data.settings.bili_quality;
+            let accent = p.accent;
+            let rows = crate::bilibili::QUALITIES.iter().map(|(qn, label)| {
+                let qn = *qn;
+                let active = qn == current;
+                div()
+                    .id(format!("quality-item-{qn}"))
+                    .h(px(30.0))
+                    .px(px(10.0))
+                    .rounded(px(8.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(rgba(0xFFFFFF1A)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_bili_quality(qn, window, cx)
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(if active { accent } else { p.soft })
+                            .child(label.to_string()),
+                    )
+                    .children(active.then(|| div().w(px(5.0)).h(px(5.0)).rounded_full().bg(accent)))
+                    .into_any_element()
+            });
+            div()
+                .absolute()
+                .right(px(56.0))
+                .bottom(px(72.0))
+                .w(px(126.0))
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(rgba(0xFFFFFF1A))
+                .bg(rgba(0x14161FF5))
+                .p(px(6.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .children(rows)
+                .into_any_element()
+        });
 
         let _ = window;
         div()
@@ -7639,158 +8380,15 @@ impl AppView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(stage),
+                            .child(stage)
+                            .children(notice)
+                            .children(stats),
                     )
-                    .child(self.render_video_lyrics(cx)),
             )
             .child(top)
             .child(bar)
-            .into_any_element()
-    }
-
-    fn render_video_lyrics(&self, cx: &mut Context<Self>) -> AnyElement {
-        let p = palette(self.data.settings.accent);
-        let active_line = self.lyrics.index_at(self.lyric_clock());
-        let lyric_offset = self.data.settings.lyric_offset;
-        let mut lines = Vec::new();
-
-        if self.lyrics.is_empty() {
-            lines.push(
-                div()
-                    .w_full()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(13.0))
-                    .text_color(p.muted)
-                    .child("暂无歌词")
-                    .into_any_element(),
-            );
-        } else if self.lyrics.synced {
-            let line_h = (self.lyric_font + 6.0) * 1.45 + 10.0;
-            for _ in 0..6 {
-                lines.push(div().w_full().h(px(line_h)).into_any_element());
-            }
-            for (index, line) in self.lyrics.lines.iter().enumerate() {
-                let is_active = Some(index) == active_line;
-                let time = (line.time - lyric_offset).max(0.0);
-                let main_text_size = if is_active {
-                    self.lyric_font + 6.0
-                } else {
-                    self.lyric_font
-                };
-                let line_height = if is_active {
-                    (self.lyric_font + 6.0) * 1.45
-                } else {
-                    self.lyric_font * 1.4
-                };
-                let main = if is_active && !line.words.is_empty() {
-                    let clock = self.lyric_clock();
-                    let words: Vec<AnyElement> = line
-                        .words
-                        .iter()
-                        .map(|word| {
-                            div()
-                                .text_size(px(main_text_size))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(if clock >= word.time { p.accent } else { p.muted })
-                                .line_height(px(line_height))
-                                .child(word.text.clone())
-                                .into_any_element()
-                        })
-                        .collect();
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .line_height(px(line_height))
-                        .children(words)
-                } else {
-                    div()
-                        .w_full()
-                        .text_size(px(main_text_size))
-                        .font_weight(if is_active {
-                            FontWeight::BOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if is_active { p.accent } else { p.muted })
-                        .line_height(px(line_height))
-                        .child(line.text.clone())
-                };
-                let mut row = div()
-                    .id(format!("lyric-line-{index}"))
-                    .w_full()
-                    .py(px(4.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.seek_to_lyric(index, time, cx)
-                    }))
-                    .child(main);
-                if !line.sub.trim().is_empty() {
-                    row = row.child(
-                        div()
-                            .w_full()
-                            .text_size(px((self.lyric_font - 4.0).max(12.0)))
-                            .text_color(if is_active { p.text } else { p.muted })
-                            .opacity(if is_active { 0.85 } else { 0.55 })
-                            .line_height(px((self.lyric_font - 4.0).max(12.0) * 1.35))
-                            .italic()
-                            .child(line.sub.clone()),
-                    );
-                }
-                lines.push(row.into_any_element());
-            }
-            for _ in 0..6 {
-                lines.push(div().w_full().h(px(line_h)).into_any_element());
-            }
-        } else {
-            for line in &self.lyrics.lines {
-                lines.push(
-                    div()
-                        .w_full()
-                        .py(px(4.0))
-                        .text_size(px(self.lyric_font))
-                        .text_color(p.muted)
-                        .line_height(px(self.lyric_font * 1.4))
-                        .child(line.text.clone())
-                        .into_any_element(),
-                );
-            }
-        }
-
-        let mut list = div()
-            .id("video-lyric-lines")
-            .w(px(330.0))
-            .h_full()
-            .flex_shrink_0()
-            .px(px(20.0))
-            .pt(px(66.0))
-            .pb(px(82.0))
-            .flex()
-            .flex_col()
-            .gap(px(1.0))
-            .overflow_y_scroll()
-            .track_scroll(&self.lyric_scroll)
-            .children(lines);
-        if self.lyrics.is_empty() {
-            list = list.justify_center();
-        } else if !self.lyrics.synced {
-            list = list.justify_start();
-        }
-
-        div()
-            .h_full()
-            .flex_shrink_0()
-            .bg(rgba(0x0C0D13E8))
-            .border_l(px(1.0))
-            .border_color(rgba(0xFFFFFF14))
-            .child(list)
+            .children(quality_backdrop)
+            .children(quality_menu)
             .into_any_element()
     }
 
@@ -7970,9 +8568,10 @@ impl AppView {
                     .into_any_element(),
             );
         } else if self.lyrics.synced {
-            // 同步歌词：前后各 8 行 padding 让活跃行可以滚到视口中央。
+            // 同步歌词：前后留白足够容纳较高视口下的居中滚动。
             let line_h = (self.lyric_font + 6.0) * 1.45 + 10.0; // py(5)*2 + line_height
-            for _ in 0..8 {
+            let padding_rows = self.lyric_padding_rows();
+            for _ in 0..padding_rows {
                 lines.push(
                     div()
                         .w_full()
@@ -7980,88 +8579,10 @@ impl AppView {
                         .into_any_element(),
                 );
             }
-            for (index, line) in self.lyrics.lines.iter().enumerate() {
-                let is_active = Some(index) == active_line;
-                let time = (line.time - lyric_offset).max(0.0);
-                let has_sub = !line.sub.trim().is_empty();
-                let mut row = div()
-                    .id(format!("lyric-line-{}", index))
-                    .w_full()
-                    .py(px(4.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.seek_to_lyric(index, time, cx)
-                    }))
-                    .hover(move |style| style.text_color(p.text));
-                let main_text_size = if is_active {
-                    self.lyric_font + 6.0
-                } else {
-                    self.lyric_font
-                };
-                let line_height_px = if is_active {
-                    (self.lyric_font + 6.0) * 1.45
-                } else {
-                    self.lyric_font * 1.4
-                };
-                let main = if is_active && !line.words.is_empty() {
-                    // 逐字高亮：按当前播放时间把活跃行拆成多个 span
-                    let clock = self.lyric_clock();
-                    let word_children: Vec<AnyElement> = line
-                        .words
-                        .iter()
-                        .map(|w| {
-                            let sung = clock >= w.time;
-                            let color = if sung { p.accent } else { p.muted };
-                            div()
-                                .text_size(px(main_text_size))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(color)
-                                .line_height(px(line_height_px))
-                                .child(w.text.clone())
-                                .into_any_element()
-                        })
-                        .collect();
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .line_height(px(line_height_px))
-                        .children(word_children)
-                } else {
-                    div()
-                        .w_full()
-                        .text_size(px(main_text_size))
-                        .font_weight(if is_active {
-                            FontWeight::BOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if is_active { p.accent } else { p.muted })
-                        .line_height(px(line_height_px))
-                        .child(line.text.clone())
-                };
-                row = row.child(main);
-                if has_sub {
-                    let sub_color = if is_active { p.text } else { p.muted };
-                    row = row.child(
-                        div()
-                            .w_full()
-                            .text_size(px((self.lyric_font - 4.0).max(12.0)))
-                            .font_weight(FontWeight::NORMAL)
-                            .text_color(sub_color)
-                            .opacity(if is_active { 0.85 } else { 0.55 })
-                            .line_height(px((self.lyric_font - 4.0).max(12.0) * 1.35))
-                            .italic()
-                            .child(line.sub.clone()),
-                    );
-                }
-                lines.push(row.into_any_element());
+            for index in 0..self.lyrics.lines.len() {
+                lines.push(self.lyric_row(index, active_line, &p, cx));
             }
-            for _ in 0..8 {
+            for _ in 0..padding_rows {
                 lines.push(
                     div()
                         .w_full()
@@ -11041,6 +11562,11 @@ impl Render for AppView {
                     // 视频页：左右键当快进快退，Esc 退出
                     "left" if this.page == Page::BiliVideo => this.seek_video_by(-10.0, cx),
                     "right" if this.page == Page::BiliVideo => this.seek_video_by(10.0, cx),
+                    // F9：视频页的预读/卡顿诊断信息
+                    "f9" if this.page == Page::BiliVideo => {
+                        this.video_stats = !this.video_stats;
+                        cx.notify();
+                    }
                     "left" if event.keystroke.modifiers.control => this.advance(-1, cx),
                     "right" if event.keystroke.modifiers.control => this.advance(1, cx),
                     "escape" => {

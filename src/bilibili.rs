@@ -220,11 +220,33 @@ fn dash_audio(bvid: &str, cid: i64) -> Option<String> {
     best.map(|item| item.0)
 }
 
-/// `qn=80` 是未登录状态下能拿到的最高档（720P）。
+/// 可选的清晰度档位，从高到低排（下拉菜单按这个顺序展示）。
+/// qn 是 B 站的清晰度编号，80 以上需要登录态，未登录时接口会自动降级。
+pub const QUALITIES: &[(u32, &str)] = &[
+    (120, "4K"),
+    (116, "1080P60"),
+    (112, "1080P+"),
+    (80, "1080P"),
+    (74, "720P60"),
+    (64, "720P"),
+    (32, "480P"),
+    (16, "360P"),
+];
+
+pub fn quality_label(qn: u32) -> String {
+    QUALITIES
+        .iter()
+        .find(|(code, _)| *code == qn)
+        .map(|(_, label)| label.to_string())
+        .unwrap_or_else(|| format!("qn{qn}"))
+}
+
+/// `qn` 指定清晰度（默认 720P）。B 站会按账号权限自动降级，
+/// 实际拿到的档位放在 `VideoFile::quality` 里，界面上显示的就是真实档位。
 /// 视频页通过 Range 转发渐进式 MP4，画面与音频都按需读取。
-fn progressive_mp4(bvid: &str, cid: i64) -> Result<Vec<String>, String> {
+fn progressive_mp4(bvid: &str, cid: i64, qn: u32) -> Result<(Vec<String>, u32), String> {
     let data = bili_get(&format!(
-        "/x/player/playurl?bvid={bvid}&cid={cid}&fnval=0&fnver=0&fourk=0&platform=pc&qn=80"
+        "/x/player/playurl?bvid={bvid}&cid={cid}&fnval=0&fnver=0&fourk=1&platform=pc&qn={qn}"
     ))?;
     let mut urls = Vec::new();
     if let Some(url) = data["durl"][0]["url"].as_str() {
@@ -243,12 +265,18 @@ fn progressive_mp4(bvid: &str, cid: i64) -> Result<Vec<String>, String> {
     if urls.is_empty() {
         return Err("B 站没有返回可播放地址".to_string());
     }
-    Ok(urls)
+    let actual = data["quality"].as_u64().unwrap_or(qn as u64) as u32;
+    Ok((urls, actual))
 }
 
 /// 依次尝试主线路和备用线路下载完整 MP4，全部失败才报错。
-fn fetch_progressive(bvid: &str, cid: i64, target: &std::path::Path) -> Result<(), String> {
-    let urls = progressive_mp4(bvid, cid)?;
+fn fetch_progressive(
+    bvid: &str,
+    cid: i64,
+    qn: u32,
+    target: &std::path::Path,
+) -> Result<(), String> {
+    let (urls, _) = progressive_mp4(bvid, cid, qn)?;
     fetch_progressive_urls(&urls, target)
 }
 
@@ -269,16 +297,27 @@ pub struct VideoFile {
     pub source: crate::video::VideoSource,
     pub audio: Option<PathBuf>,
     pub duration: f64,
+    /// 实际拿到的清晰度（B 站可能因为权限降级）
+    pub quality: u32,
 }
 
-pub fn resolve_video(bvid: &str) -> Result<VideoFile, String> {
+/// 缓存文件名。720P 沿用老名字，之前下好的片子不会被判成"没缓存"。
+fn video_cache_name(bvid: &str, quality: u32) -> String {
+    if quality == 64 {
+        format!("bili-{bvid}-720p.mp4")
+    } else {
+        format!("bili-{bvid}-{quality}p.mp4")
+    }
+}
+
+pub fn resolve_video(bvid: &str, quality: u32) -> Result<VideoFile, String> {
     let detail = view(bvid)?;
     let cid = detail["cid"]
         .as_i64()
         .ok_or_else(|| "B 站视频缺少 cid".to_string())?;
     let duration = detail["duration"].as_f64().unwrap_or(0.0);
     let dir = net::cache_dir("bilibili");
-    let target = dir.join(format!("bili-{bvid}-720p.mp4"));
+    let target = dir.join(video_cache_name(bvid, quality));
     let audio = resolve_dash_audio(bvid, cid);
     let cached = std::fs::metadata(&target)
         .map(|meta| meta.len() > 0)
@@ -288,17 +327,21 @@ pub fn resolve_video(bvid: &str) -> Result<VideoFile, String> {
             source: crate::video::VideoSource::File(target),
             audio,
             duration,
+            quality,
         });
     }
 
-    let urls = progressive_mp4(bvid, cid)?;
-    if let Ok(stream) =
-        net::StreamingProxy::start(urls.clone(), net::UA_PC, &[("Referer", REFERER)])
-    {
+    let (urls, actual) = progressive_mp4(bvid, cid, quality)?;
+    if let Ok(stream) = net::StreamingProxy::start(
+        urls.clone(),
+        net::UA_PC,
+        &[("Referer", REFERER)],
+    ) {
         return Ok(VideoFile {
             source: crate::video::VideoSource::Stream(Arc::new(stream)),
             audio,
             duration,
+            quality: actual,
         });
     }
 
@@ -307,6 +350,7 @@ pub fn resolve_video(bvid: &str) -> Result<VideoFile, String> {
         source: crate::video::VideoSource::File(target),
         audio,
         duration,
+        quality,
     })
 }
 
@@ -350,9 +394,10 @@ pub fn resolve(bvid: &str, pic: &str) -> Result<Resolved, String> {
         });
     }
 
-    let target = dir.join(format!("bili-{bvid}-720p.mp4"));
+    // 没有 DASH 音轨时退回渐进式 MP4 当音源，用 720P 足够、也最稳
+    let target = dir.join(video_cache_name(bvid, 64));
     if !target.exists() {
-        fetch_progressive(bvid, cid, &target)?;
+        fetch_progressive(bvid, cid, 64, &target)?;
     }
     let cover = net::cache_cover(pic, "bilibili", &format!("bili-{bvid}"), net::UA_PC, &[]);
     Ok(Resolved {
