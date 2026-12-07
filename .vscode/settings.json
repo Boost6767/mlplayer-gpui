@@ -1,0 +1,11 @@
+{
+  "rust-analyzer.check.command": "check",
+  "rust-analyzer.cargo.allTargets": true,
+  "files.watcherExclude": {
+    "**/target/**": true
+  },
+  "search.exclude": {
+    "**/target": true
+  },
+  "files.eol": "\r\n"
+}

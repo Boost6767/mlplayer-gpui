@@ -1,0 +1,50 @@
+{
+  // F5 直接调试：CodeLLDB 会先跑 cargo build，再用 lldb 启动 target/debug/mlplayer-gpui.exe
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "type": "lldb",
+      "request": "launch",
+      "name": "调试 mlplayer-gpui（CodeLLDB）",
+      "cargo": {
+        "args": ["build", "--bin=mlplayer-gpui"],
+        "filter": {
+          "name": "mlplayer-gpui",
+          "kind": "bin"
+        }
+      },
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "env": {
+        "RUST_BACKTRACE": "1"
+      },
+      "console": "integratedTerminal",
+      "sourceLanguages": ["rust"]
+    },
+    {
+      "type": "lldb",
+      "request": "launch",
+      "name": "调试已有 exe（不重新编译）",
+      "program": "${workspaceFolder}/target/debug/mlplayer-gpui.exe",
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "env": {
+        "RUST_BACKTRACE": "1"
+      },
+      "console": "integratedTerminal",
+      "sourceLanguages": ["rust"]
+    },
+    {
+      // 备选：用 VS 2022 自带调试器（需要装了「使用 C++ 的桌面开发」工作负载）
+      "type": "cppvsdbg",
+      "request": "launch",
+      "name": "调试 mlplayer-gpui（VS 2022 调试器）",
+      "program": "${workspaceFolder}/target/debug/mlplayer-gpui.exe",
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "environment": [{ "name": "RUST_BACKTRACE", "value": "1" }],
+      "preLaunchTask": "cargo build"
+    }
+  ]
+}

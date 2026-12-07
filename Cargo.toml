@@ -1,0 +1,79 @@
+[package]
+name = "mlplayer-gpui"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight ML Player built with GPUI Kit"
+license = "MIT"
+
+[dependencies]
+gpui-kit = "0.11.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1"
+walkdir = "2"
+lofty = "0.18"
+rodio = { version = "0.20", default-features = false, features = [
+    "mp3",
+    "wav",
+    "vorbis",
+    "flac",
+    "symphonia-aac",
+    "symphonia-isomp4",
+] }
+# B 站 / 汽水的音频是 mp4 容器，rodio 自带的 mp4 解码路径会 panic，
+# 这里直接依赖 symphonia（版本与 rodio 内部一致，不会重复编译）自己解。
+symphonia = { version = "0.5", default-features = false, features = [
+    "aac",
+    "isomp4",
+] }
+rfd = "0.14"
+chrono = { version = "0.4", features = ["clock"] }
+encoding_rs = "0.8"
+ureq = "2"
+qrcodegen = "1.8"
+aes = "0.8"
+cbc = "0.1"
+cipher = "0.4"
+base64 = "0.22"
+num-bigint = "0.4"
+num-traits = "0.2"
+rand = "0.8"
+percent-encoding = "2"
+souvlaki = "0.8"
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "jpeg",
+    "webp",
+    "bmp",
+] }
+raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+# 视频页用系统自带的 Media Foundation 解视频轨，音频仍走 rodio
+windows = { version = "0.61", features = [
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_Graphics_Gdi",
+] }
+
+[profile.dev.package]
+gpui-pre = { opt-level = 3 }
+gpui-component = { opt-level = 3 }
+gpui-kit = { opt-level = 3 }
+gpui-kit-assets = { opt-level = 3 }
+gpui-pre-platform = { opt-level = 3 }
+rustybuzz = { opt-level = 3 }
+taffy = { opt-level = 3 }
+ttf-parser = { opt-level = 3 }
+
+[workspace]
