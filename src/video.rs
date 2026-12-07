@@ -1,16 +1,8 @@
-//! B 站视频页的播放内核。
+//! B 站视频页的播放内核：Media Foundation 解视频轨（RGB32），音频仍由 `AudioEngine` 播。
 //!
-//! 视频轨交给系统自带的 Media Foundation（`IMFSourceReader` 输出 RGB32），
-//! 音频仍由 `AudioEngine` 播同一个 mp4，因此音量、暂停、seek、EQ 全部复用主播放器。
-//!
-//! 在播放时钟上的处理：解码线程**不**跟着时钟一帧一帧地等，而是尽量往前解，
-//! 把画面按时间戳塞进一个小队列（预读约 1.2 秒 / 受内存上限约束），
-//! UI 每帧从队列里取“时间戳不超过播放位置的最新一帧”。这样网络抖一下、
-//! 解码慢一帧，都还有几帧余量顶着，不会立刻卡住。
-//!
-//! 网络流上的 `SourceReader` 很脆：seek 越界、连接被掐、EOS 提前返回都会让同一个
-//! 读者再也吐不出帧，而声音照旧在放——现象就是「画面卡住、声音正常」。所以这里
-//! 把读者当成可抛弃对象：先原地重新对齐，对不上再重开一路，连续失败才写错误交给 UI。
+//! 解码线程尽量往前解，把画面按时间戳塞进小队列，UI 每帧取「不超过播放位置的最新一帧」。
+//! 网络流上的 `SourceReader` 很脆（seek 越界、断连、提前 EOS 都会让它再也吐不出帧），
+//! 所以把它当成可抛弃对象：坏了就重开一路，连续失败才把错误交给 UI。
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -24,10 +16,10 @@ use windows::core::{Interface, HSTRING};
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer, IMFMediaType, IMFSourceReader, MFCreateAttributes, MFCreateMediaType,
     MFCreateSourceReaderFromURL, MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_RGB32,
-    MFSTARTUP_NOSOCKET, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+    MFSTARTUP_FULL, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_SOURCE_READER_ALL_STREAMS,
-    MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-    MF_VERSION,
+    MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_VERSION,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
@@ -35,33 +27,32 @@ use windows::Win32::System::Variant::VT_I8;
 
 use crate::audio::PlaybackState;
 
-/// Media Foundation 的时间单位是 100ns。
+/// Media Foundation 时间单位是 100ns。
 const TICKS: f64 = 10_000_000.0;
-/// 画面最多预读到时时钟之后多少秒。太小起不到缓冲作用，太大会拖慢 seek 的响应，
-/// 而且会让解码线程一直满负荷跑、抢渲染的 CPU。
+/// 画面最多领先时钟多少秒：兼顾抗抖动和拖动响应。
 const LEAD_SECONDS: f64 = 3.0;
-/// 预读队列占用的内存上限（按帧尺寸换算成帧数，再夹在 6~60 帧之间）。
-/// 720p 一帧 3.5MB，192MB 能攒 50 多帧（约 2 秒）；1080p 也能有 20 帧。
+/// 预读队列内存上限。
 const QUEUE_BUDGET_BYTES: usize = 192 * 1024 * 1024;
-/// 连续重开解码器的次数上限，超过就认输并把原因交给 UI。
+/// 连续重开读者的次数上限。
 const REOPEN_LIMIT: u32 = 5;
-/// 但一路读者只要正常出过图，额度就会还回去；这里给一个总量上限兜底，
-/// 免得「出一帧就卡」的流把我们带进无限重开的循环。
+/// 重开总次数上限，兜底「出一帧就卡」的流。
 const REOPEN_TOTAL_LIMIT: u32 = 24;
-/// 在同一个位置上反复 seek 却一帧都没出，超过这个次数就重开。
+/// 同一位置反复 seek 却不出帧的次数上限。
 const SEEK_LIMIT: u32 = 3;
-/// 队列空着、时钟在走，多久没进来新帧就判定读者僵住（秒）。
+/// 队列空且时钟在走，多久没新帧就判定读者僵死。
 const STALL_SECONDS: f64 = 3.0;
-/// 判僵死时要求时钟已经往前走了多少秒，避免把「缓冲慢」当卡住。
+/// 判僵死时要求时钟已前进多少秒，避免把缓冲慢当卡住。
 const STALL_ADVANCE: f64 = 1.2;
-/// 原地重新对齐（不换连接）的次数上限，超过才真的重开读者。
+/// 原地重新对齐的次数上限，超过才重开读者。
 const RESYNC_LIMIT: u32 = 2;
 
 pub struct VideoSession {
-    /// 预读队列：时间戳 → 画面，按时间升序。
+    /// 预读队列，按时间升序。
     queue: Arc<Mutex<VecDeque<(f64, Arc<RenderImage>)>>>,
     error: Arc<Mutex<String>>,
     stop: Arc<AtomicBool>,
+    /// UI 拖动下发的定位请求（秒）。
+    seek_request: Arc<Mutex<Option<f64>>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -72,11 +63,11 @@ pub enum VideoSource {
 }
 
 impl VideoSession {
-    /// `clock` 是主播放器的状态，画面的节奏完全跟着它。
     pub fn open(source: VideoSource, clock: Arc<Mutex<PlaybackState>>) -> Self {
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let error = Arc::new(Mutex::new(String::new()));
         let stop = Arc::new(AtomicBool::new(false));
+        let seek_request = Arc::new(Mutex::new(None));
         let worker = {
             let worker = Worker {
                 source,
@@ -84,6 +75,7 @@ impl VideoSession {
                 queue: queue.clone(),
                 error: error.clone(),
                 stop: stop.clone(),
+                seek_request: seek_request.clone(),
                 emits: std::cell::Cell::new(0),
             };
             thread::spawn(move || worker.run())
@@ -92,13 +84,22 @@ impl VideoSession {
             queue,
             error,
             stop,
+            seek_request,
             worker: Some(worker),
         }
     }
 
-    /// 取播放位置 `clock` 该显示的那一帧：队列里最后一个时间戳不超过它的。
-    ///
-    /// 顺手把过期的帧丢掉（它们已经没机会显示了，留着只占内存）。
+    /// 跳转到 `seconds`：清空队列，由解码线程换一路新读者定位。
+    pub fn seek(&self, seconds: f64) {
+        if let Ok(mut request) = self.seek_request.lock() {
+            *request = Some(seconds.max(0.0));
+        }
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.clear();
+        }
+    }
+
+    /// 取 `clock` 该显示的那一帧，顺手丢掉过期帧。
     pub fn frame_at(&self, clock: f64) -> Option<Arc<RenderImage>> {
         let mut queue = self.queue.lock().ok()?;
         let mut chosen = None;
@@ -114,7 +115,7 @@ impl VideoSession {
         chosen
     }
 
-    /// 预读状态：队列里还有几帧、队尾的时间戳。UI 的调试信息用。
+    /// 队列里还有几帧、队尾时间戳。UI 调试信息用。
     pub fn stats(&self) -> (usize, Option<f64>) {
         self.queue
             .lock()
@@ -126,7 +127,7 @@ impl VideoSession {
         self.error.lock().map(|error| error.clone()).unwrap_or_default()
     }
 
-    /// 解码线程还活着吗？已经退出（出错或被卡死）时，UI 可以重开一路。
+    /// 解码线程还活着吗？退出后 UI 可以重开一路。
     pub fn alive(&self) -> bool {
         self.worker
             .as_ref()
@@ -143,9 +144,12 @@ impl Drop for VideoSession {
 
 /// 一路读者失败后的恢复方式。
 enum Recover {
-    /// 换一个新的 SourceReader 接着放（位置沿用当前播放时钟）
+    /// 重开一路读者，位置沿用当前播放时钟。
     Reopen,
-    /// 再重开也没意义，把原因报给 UI
+    /// 拖动：重开读者，并在读第一帧前定位到指定秒数。
+    /// 原地 `SetCurrentPosition` 实测不可靠（返回成功但画面仍从原处开始）。
+    SeekTo(f64),
+    /// 无法恢复，把原因交给 UI。
     Fatal(String),
 }
 
@@ -155,15 +159,28 @@ struct Worker {
     queue: Arc<Mutex<VecDeque<(f64, Arc<RenderImage>)>>>,
     error: Arc<Mutex<String>>,
     stop: Arc<AtomicBool>,
-    /// 累计出过多少张图：用来判断一路读者到底能不能用
+    seek_request: Arc<Mutex<Option<f64>>>,
+    /// 累计出图数，用来判断一路读者能不能用。
     emits: std::cell::Cell<u32>,
+}
+
+/// 把解码线程降到低于正常优先级，别抢 UI 和声卡回调的 CPU。
+fn lower_thread_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
 }
 
 impl Worker {
     fn run(self) {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            match MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) {
+            lower_thread_priority();
+            // 要通过本地 HTTP 代理读流，NOSOCKET 会关掉媒体框架的网络栈。
+            match MFStartup(MF_VERSION, MFSTARTUP_FULL) {
                 Ok(()) => {
                     if let Err(error) = self.drive() {
                         if let Ok(mut slot) = self.error.lock() {
@@ -187,16 +204,24 @@ impl Worker {
         let mut restarts = 0u32;
         let mut total = 0u32;
         let mut last_emits = self.emits.get();
+        // 下一路读者创建后直接落到哪个位置（秒）。
+        let mut start_at: Option<f64> = None;
         loop {
             if self.stop.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            match self.decode_once() {
+            match self.decode_once(start_at.take()) {
                 Ok(()) => return Ok(()),
                 Err(Recover::Fatal(message)) => return Err(message),
+                Err(Recover::SeekTo(target)) => {
+                    // 拖动是用户动作，不算读者故障：重置连续失败额度，立即重开。
+                    start_at = Some(target);
+                    restarts = 0;
+                    last_emits = self.emits.get();
+                    continue;
+                }
                 Err(Recover::Reopen) => {
-                    // 这一路只要正常出过图，就说明流本身没坏（只是偶发卡顿），
-                    // 把连续失败额度还回去，否则几次小卡就彻底放弃了。
+                    // 正常出过图说明流本身没坏，把连续失败额度还回去。
                     let emits = self.emits.get();
                     if emits != last_emits {
                         last_emits = emits;
@@ -210,14 +235,13 @@ impl Worker {
                     if self.stop.load(Ordering::Relaxed) {
                         return Ok(());
                     }
-                    // 给网络和解复用器一点恢复时间
                     thread::sleep(Duration::from_millis(200));
                 }
             }
         }
     }
 
-    fn decode_once(&self) -> Result<(), Recover> {
+    fn decode_once(&self, start_at: Option<f64>) -> Result<(), Recover> {
         unsafe {
             let reader = open_reader(&self.source).map_err(Recover::Fatal)?;
             let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -233,29 +257,35 @@ impl Worker {
                 return Err(Recover::Fatal("视频轨没有可用的画面尺寸".to_string()));
             }
             let frame_bytes = width as usize * height as usize * 4;
-            // 预读深度：按内存预算换算，避免 4K 时把内存吃爆
             let capacity = (QUEUE_BUDGET_BYTES / frame_bytes.max(1)).clamp(6, 60);
 
-            // 重开一路读者时先对齐到当前播放位置，否则会从第一帧重新解码
-            let mut last_position = clock_state(&self.clock).0;
+            // 先定位再读第一帧：新读者里没有旧位置的残留帧，定位才准。
+            let (clock_position, _, _, duration) = clock_state(&self.clock);
+            let mut last_position = start_at.unwrap_or(clock_position);
+            if start_at.is_some() && duration > 0.5 {
+                // 超出片长的定位会报 MF_E_INVALID_POSITION。
+                last_position = last_position.clamp(0.0, duration - 0.05);
+            }
+            // 定位后给时钟 1 秒宽限：音频 seek 是异步的，别误判成又跳了一次。
+            let position_grace = start_at.map(|_| Instant::now());
+            // 用第一帧核对定位是否生效。
+            let mut verify_seek = start_at.is_some();
             if last_position > 0.5 {
-                seek_reader(&reader, last_position).map_err(Recover::Fatal)?;
+                // 定位失败不致命，由后面的追帧逻辑逼近目标。
+                let _ = seek_reader(&reader, last_position);
             }
             self.clear_queue();
 
             let mut buffer = vec![0u8; frame_bytes];
             let mut empty_reads = 0u32;
-            // 同一个位置上反复 seek 却一帧都没出：多半是读者已经不认偏移量了
             let mut seeks_without_frame = 0u32;
-            // 队列空着却久久不出新帧时的原地抢救次数
             let mut resyncs = 0u32;
-            // 上一次真正塞进队列的时刻 / 当时的播放位置
             let mut last_push = Instant::now();
             let mut push_clock = last_position;
-            // 队尾时间戳：判断预读是不是已经够深
             let mut tail_time = last_position;
-            // 本次读者是否已经出过帧（暂停时要靠它决定还要不要继续解）
             let mut primed = false;
+            // 从这里开始连续解到远落后于时钟的帧（长 GOP 的正常追赶，不算 seek 失败）。
+            let mut behind_since: Option<Instant> = None;
             loop {
                 if self.stop.load(Ordering::Relaxed) {
                     return Ok(());
@@ -264,34 +294,35 @@ impl Worker {
                 if finished {
                     return Ok(());
                 }
-                // 用户拖动进度条或切了位置：解码器跟着跳，队列里的旧画面作废
-                if (position - last_position).abs() > 0.75 {
-                    seek_reader(&reader, position).map_err(|_| Recover::Reopen)?;
+                let request = self
+                    .seek_request
+                    .lock()
+                    .ok()
+                    .and_then(|mut request| request.take());
+                if let Some(target) = request {
                     self.clear_queue();
-                    last_position = position;
-                    empty_reads = 0;
-                    seeks_without_frame = 0;
-                    resyncs = 0;
-                    last_push = Instant::now();
-                    push_clock = position;
-                    tail_time = position;
-                    primed = false;
-                    continue;
+                    return Err(Recover::SeekTo(target));
+                }
+                // 位置被外部改掉（快捷键、恢复播放等）时同样换读者重新定位。
+                let in_grace = position_grace
+                    .map(|at| at.elapsed() < Duration::from_secs(1))
+                    .unwrap_or(false);
+                if !in_grace && (position - last_position).abs() > 0.75 {
+                    self.clear_queue();
+                    return Err(Recover::SeekTo(position));
                 }
                 last_position = position;
                 if paused && primed {
                     thread::sleep(Duration::from_millis(15));
                     continue;
                 }
-                // 预读够了就停手：队列满，或者队尾已经超前播放位置太多。
-                // 这里是卡顿和内存的平衡点——1.2 秒的余量足够顶住常见的网络抖动。
+                // 预读够了就停手。
                 let tail = tail_time.max(position);
                 if queue_len(&self.queue) >= capacity || tail - position > LEAD_SECONDS {
                     thread::sleep(Duration::from_millis(8));
                     continue;
                 }
-                // 队列空着、时钟还在走，却久久等不到新帧：读者僵住了。
-                // 先用原地重新对齐抢救（不动连接、不丢已缓冲的数据）。
+                // 队列空着却久久不出新帧：先原地重新对齐抢救。
                 if queue_len(&self.queue) == 0
                     && !paused
                     && last_push.elapsed().as_secs_f64() > STALL_SECONDS
@@ -319,12 +350,10 @@ impl Worker {
                     return Err(Recover::Reopen);
                 }
                 if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-                    // 时钟还没到片尾却报 EOS：网络流被截断或 seek 越界，
-                    // 换一路读者从当前位置接着放，否则画面就永远停在最后一帧。
+                    // 时钟没到片尾却 EOS：流被截断或 seek 越界，换一路接着放。
                     if !paused && duration > 0.0 && position < duration - 2.0 {
                         return Err(Recover::Reopen);
                     }
-                    // 正常到片尾：队列里剩下的帧让 UI 播完再收工
                     if queue_len(&self.queue) > 0 {
                         thread::sleep(Duration::from_millis(10));
                         continue;
@@ -332,7 +361,7 @@ impl Worker {
                     return Ok(());
                 }
                 let Some(sample) = sample else {
-                    // 没有样本只是流事件（缓冲、重连），连续空读太久才认定读者死了
+                    // 没有样本只是流事件，连续空读太久才认定读者死了。
                     empty_reads += 1;
                     if empty_reads > 200 {
                         return Err(Recover::Reopen);
@@ -344,51 +373,83 @@ impl Worker {
 
                 let frame_time = timestamp as f64 / TICKS;
                 let ahead = frame_time - position;
-                // 这一帧比时钟落后太多：说明 seek 没落到目标位置，重新对齐。
-                // 必须限次——读者要是不认偏移量，无限重试就是「画面永远定住」。
-                if ahead < -2.0 {
-                    seeks_without_frame += 1;
-                    if seeks_without_frame > SEEK_LIMIT {
-                        return Err(Recover::Reopen);
+                // 定位后第一帧就落后一个 GOP 以上：定位没生效，补一次原地定位。
+                if verify_seek {
+                    verify_seek = false;
+                    if position - frame_time > 8.0 {
+                        let _ = seek_reader(&reader, position);
+                        continue;
                     }
-                    seek_reader(&reader, position).map_err(|_| Recover::Reopen)?;
-                    self.clear_queue();
-                    last_push = Instant::now();
-                    push_clock = position;
-                    tail_time = position;
-                    primed = false;
+                }
+                // 落后多是 seek 落在前面的关键帧，顺着解完 GOP 就能追上；
+                // 连续追 4 秒还追不上才认定 seek 失败，原地重新对齐。
+                if ahead < -2.0 {
+                    let since = *behind_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() > Duration::from_secs(4) {
+                        seeks_without_frame += 1;
+                        if seeks_without_frame > SEEK_LIMIT {
+                            return Err(Recover::Reopen);
+                        }
+                        seek_reader(&reader, position).map_err(|_| Recover::Reopen)?;
+                        self.clear_queue();
+                        last_push = Instant::now();
+                        push_clock = position;
+                        tail_time = position;
+                        primed = false;
+                        behind_since = None;
+                    }
                     continue;
                 }
-                // 略微过期的帧（拖地/追赶时常见）直接丢掉，不进队列
-                if ahead < -0.1 {
+                behind_since = None;
+                // 过期的帧直接丢，但 120ms 没出过帧就强制放行，避免画面定住。
+                if ahead < -0.1 && last_push.elapsed() < Duration::from_millis(120) {
                     continue;
                 }
 
-                let media_buffer = match sample.ConvertToContiguousBuffer() {
-                    Ok(buffer) => buffer,
-                    Err(_) => return Err(Recover::Reopen),
-                };
                 let mut data: *mut u8 = std::ptr::null_mut();
                 let mut length = 0u32;
                 let mut stride = (width * 4) as i32;
-                // 优先用 2D 缓冲接口，能拿到真实的每行字节数（可能带对齐填充）
                 let mut two_d: Option<IMF2DBuffer> = None;
-                if let Ok(buffer2d) = media_buffer.cast::<IMF2DBuffer>() {
-                    let mut scanline: *mut u8 = std::ptr::null_mut();
-                    let mut pitch = 0i32;
-                    if buffer2d.Lock2D(&mut scanline, &mut pitch).is_ok() {
-                        data = scanline;
-                        if pitch != 0 {
-                            stride = pitch;
+                // 优先锁样本自带缓冲，`ConvertToContiguousBuffer` 会多拷一遍整帧。
+                let mut media_buffer = None;
+                if let Ok(buffer) = sample.GetBufferByIndex(0) {
+                    if let Ok(buffer2d) = buffer.cast::<IMF2DBuffer>() {
+                        let mut scanline: *mut u8 = std::ptr::null_mut();
+                        let mut pitch = 0i32;
+                        if buffer2d.Lock2D(&mut scanline, &mut pitch).is_ok() {
+                            data = scanline;
+                            if pitch != 0 {
+                                stride = pitch;
+                            }
+                            two_d = Some(buffer2d);
+                            media_buffer = Some(buffer);
                         }
-                        two_d = Some(buffer2d);
                     }
                 }
-                if two_d.is_none() {
-                    if media_buffer.Lock(&mut data, None, Some(&mut length)).is_err() {
+                if media_buffer.is_none() {
+                    let buffer = match sample.ConvertToContiguousBuffer() {
+                        Ok(buffer) => buffer,
+                        Err(_) => return Err(Recover::Reopen),
+                    };
+                    if let Ok(buffer2d) = buffer.cast::<IMF2DBuffer>() {
+                        let mut scanline: *mut u8 = std::ptr::null_mut();
+                        let mut pitch = 0i32;
+                        if buffer2d.Lock2D(&mut scanline, &mut pitch).is_ok() {
+                            data = scanline;
+                            if pitch != 0 {
+                                stride = pitch;
+                            }
+                            two_d = Some(buffer2d);
+                        }
+                    }
+                    if two_d.is_none()
+                        && buffer.Lock(&mut data, None, Some(&mut length)).is_err()
+                    {
                         return Err(Recover::Reopen);
                     }
+                    media_buffer = Some(buffer);
                 }
+                let media_buffer = media_buffer.expect("buffer is set above");
                 copy_frame(data as *const u32, width, height, stride, &mut buffer);
                 if let Some(buffer2d) = &two_d {
                     let _ = buffer2d.Unlock2D();
@@ -428,13 +489,11 @@ fn queue_len(queue: &Arc<Mutex<VecDeque<(f64, Arc<RenderImage>)>>>) -> usize {
 fn clock_state(clock: &Arc<Mutex<PlaybackState>>) -> (f64, bool, bool, f64) {
     clock
         .lock()
-        .map(|state| (state.position, state.paused, state.finished, state.duration))
+        .map(|state| (state.live_position(), state.paused, state.finished, state.duration))
         .unwrap_or((0.0, true, false, 0.0))
 }
 
-/// SourceReader 的 seek 要传 PROPVARIANT，时间单位固定 100ns。
-///
-/// 注意 `guidTimeFormat` 必须给 `GUID_NULL` 的地址，传空指针会让 Media Foundation 崩掉。
+/// `guidTimeFormat` 必须给 `GUID_NULL` 的地址，时间单位 100ns；传空指针会让 MF 崩。
 unsafe fn seek_reader(reader: &IMFSourceReader, seconds: f64) -> Result<(), String> {
     use std::mem::ManuallyDrop;
 
@@ -461,12 +520,30 @@ unsafe fn seek_reader(reader: &IMFSourceReader, seconds: f64) -> Result<(), Stri
 }
 
 unsafe fn open_reader(source: &VideoSource) -> Result<IMFSourceReader, String> {
+    // 基础视频处理是经典管线（解码器 → 软件色彩转换 → RGB32），拖动定位可靠；
+    // 高级视频处理会插入 GPU 视频处理器，实测定位后画面仍从原处开始，只作兜底。
+    match open_reader_with(source, false) {
+        Ok(reader) => Ok(reader),
+        Err(_) => open_reader_with(source, true),
+    }
+}
+
+unsafe fn open_reader_with(
+    source: &VideoSource,
+    advanced: bool,
+) -> Result<IMFSourceReader, String> {
     let mut attributes = None;
     MFCreateAttributes(&mut attributes, 2).map_err(hresult)?;
     let attributes = attributes.ok_or("媒体框架属性创建失败")?;
-    attributes
-        .SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)
-        .map_err(hresult)?;
+    if advanced {
+        attributes
+            .SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)
+            .map_err(hresult)?;
+    } else {
+        attributes
+            .SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)
+            .map_err(hresult)?;
+    }
 
     let url = match source {
         VideoSource::File(path) => path.to_string_lossy().into_owned(),
@@ -493,7 +570,7 @@ unsafe fn open_reader(source: &VideoSource) -> Result<IMFSourceReader, String> {
     Ok(reader)
 }
 
-/// 把 Media Foundation 的 RGB32（内存里是 BGRA）拷进连续缓冲，顺手把 X 位填成不透明。
+/// MF 的 RGB32 在内存里是 BGRA，把 X 位填成不透明；stride 为负表示自下而上存储。
 unsafe fn copy_frame(source: *const u32, width: u32, height: u32, stride: i32, target: &mut [u8]) {
     let row = width as usize;
     let dst = target.as_mut_ptr() as *mut u32;
@@ -505,7 +582,6 @@ unsafe fn copy_frame(source: *const u32, width: u32, height: u32, stride: i32, t
         step = row as isize;
     }
     for y in 0..height as usize {
-        // stride 为负表示图像自下而上存储
         let source_row = if stride >= 0 {
             y
         } else {

@@ -262,6 +262,11 @@ enum CloudEvent {
         key: String,
         result: Result<String, String>,
     },
+    /// 整段视频已经落到本地缓存，可以切成本地文件解码
+    VideoCached {
+        key: String,
+        path: std::path::PathBuf,
+    },
 }
 
 struct ResolvedCloud {
@@ -608,6 +613,8 @@ pub struct AppView {
     /// 显示时钟的锚点：播放位置 + 观察时刻，用来在两次位置更新之间外推
     video_clock_base: f64,
     video_clock_at: Instant,
+    /// 上次重绘时进度文字对应的整秒，用来避免为了走秒而每帧重建界面
+    video_second: i64,
     /// 视频页调试信息（F9 开关）：预读水位、领先秒数
     video_stats: bool,
     /// 当前画面实际拿到的清晰度（qn 码），B 站可能降级，所以和设置分开存
@@ -901,6 +908,7 @@ impl AppView {
             video_recovering: false,
             video_clock_base: 0.0,
             video_clock_at: Instant::now(),
+            video_second: -1,
             video_stats: false,
             video_quality_actual: 64,
             video_quality_open: false,
@@ -992,9 +1000,10 @@ impl AppView {
             }
         }
         let snapshot = self.audio.snapshot();
+        let live_position = snapshot.live_position();
         if !snapshot.path.is_empty() {
-            if (snapshot.position - self.position).abs() > 0.001 {
-                self.position = snapshot.position;
+            if (live_position - self.position).abs() > 0.001 {
+                self.position = live_position;
                 changed = true;
             }
             if snapshot.duration > 0.0 && (snapshot.duration - self.duration).abs() > 0.001 {
@@ -2120,6 +2129,22 @@ impl AppView {
                             self.video_loading = false;
                             self.video_error.clear();
                             self.video_quality_actual = file.quality;
+                            // 画面在联网播放，音频却是本地文件；后台把整段视频拉完，
+                            // 完成后切成本地文件解码，画面才能像声音一样不受网络影响。
+                            if let Some((urls, target)) = file.cache {
+                                let tx = self.cloud_tx.clone();
+                                let cache_key = key.clone();
+                                std::thread::spawn(move || {
+                                    if let Some(path) =
+                                        crate::bilibili::download_for_cache(&urls, &target)
+                                    {
+                                        let _ = tx.send(CloudEvent::VideoCached {
+                                            key: cache_key,
+                                            path,
+                                        });
+                                    }
+                                });
+                            }
                             if file.duration > 0.0 {
                                 self.duration = file.duration;
                             }
@@ -2164,6 +2189,20 @@ impl AppView {
                         }
                     }
                 },
+                CloudEvent::VideoCached { key, path } => {
+                    // 还在看同一个视频，而且画面正挂在网络流上：就地切成本地文件解码。
+                    // 已经在本地文件的就别重开，避免无谓地打断画面。
+                    if self.current_key.as_deref() == Some(key.as_str())
+                        && self.page == Page::BiliVideo
+                        && matches!(
+                            self.video_source.as_ref(),
+                            Some(crate::video::VideoSource::Stream(_))
+                        )
+                    {
+                        self.attach_video(crate::video::VideoSource::File(path));
+                        changed = true;
+                    }
+                }
                 CloudEvent::VideoLyrics { key, result } => {
                     if self.current_key.as_deref() == Some(key.as_str())
                         && self.page == Page::BiliVideo
@@ -2676,10 +2715,15 @@ impl AppView {
                     }
                     // 视频页也靠这个脉冲刷新播放位置：画面是按位置从预读队列里取的，
                     // 位置只跟 200ms 主循环走的话，画面就会被拖成 5fps。
-                    let position = this.audio.snapshot().position;
+                    let position = this.audio.snapshot().live_position();
                     if (position - this.position).abs() > 0.0005 {
                         this.position = position;
-                        cx.notify();
+                        // 视频页的重绘交给 pump_video（换帧/走秒时各一次）。
+                        // 这里每次位置变化都 notify 等于按 60Hz 整页重建，会把
+                        // 解码和纹理上传的 CPU 抢走，反而让画面掉帧。
+                        if this.page != Page::BiliVideo {
+                            cx.notify();
+                        }
                     }
                     if this.page != Page::Player {
                         return true;
@@ -3238,6 +3282,10 @@ impl AppView {
         let target = (self.position + delta).clamp(0.0, self.duration.max(0.1));
         self.position = target;
         self.audio.seek(target);
+        // 明确让画面也跳到目标位置：只靠音频时钟跳变的话，小幅回拖不会触发重定位
+        if let Some(video) = self.video.as_ref() {
+            video.seek(target);
+        }
         self.video_frame_at = Instant::now();
         self.video_frame_pos = target;
         self.video_restarts = 0;
@@ -3320,7 +3368,12 @@ impl AppView {
         // 显示时钟：播放位置每 16~40ms 才跳一格，直接拿它去取帧，画面会按格顿。
         // 两次更新之间用本地时间外推（最多领先 60ms），取帧才连得上。
         let now = Instant::now();
-        if (self.position - self.video_clock_base).abs() > 0.0005 {
+        if !self.playing || self.paused {
+            // 暂停/未播放时锚点贴住当前位置：恢复播放的第一帧不会拿过期锚点算出一个
+            // 跳变很大的时钟，画面也就不会先跳一格再退回。
+            self.video_clock_base = self.position;
+            self.video_clock_at = now;
+        } else if (self.position - self.video_clock_base).abs() > 0.0005 {
             self.video_clock_base = self.position;
             self.video_clock_at = now;
         }
@@ -3336,8 +3389,13 @@ impl AppView {
             Some(video) => (video.error(), video.alive(), video.frame_at(clock)),
             None => (String::new(), false, None),
         };
+        // 只在界面内容真的变了才 notify。这个回调本身就挂在每一帧上，
+        // 继续用 cx.notify() 强制整页重建，等于让视频页白白按刷新率重排 + 全量重绘，
+        // 抢走解码线程和纹理上传要的 CPU，反过来更容易掉帧。
+        let mut redraw = false;
         if !error.is_empty() && self.video_error != error {
             self.video_error = error;
+            redraw = true;
         }
         // 每帧换一张 RenderImage，旧的要主动从图集里摘掉，否则显存/内存一路涨。
         if let Some(frame) = frame {
@@ -3350,14 +3408,21 @@ impl AppView {
                 if let Some(old) = self.video_shown.replace(frame) {
                     let _ = window.drop_image(old);
                 }
-                self.video_frame_at = Instant::now();
+                self.video_frame_at = now;
                 self.video_frame_pos = self.position;
                 // 新画面出来了，说明这一路读者是好的，重试次数清零
                 self.video_restarts = 0;
                 self.video_recovering = false;
                 // 有帧在出就说明解码是好的，之前的报错（比如半路中断）不再成立
                 self.video_error.clear();
+                redraw = true;
             }
+        }
+        // 进度文字只精确到秒，整秒变化时重绘一次即可；换帧本身也会触发重绘。
+        let second = self.position.floor() as i64;
+        if second != self.video_second {
+            self.video_second = second;
+            redraw = true;
         }
         // 卡死自愈：时钟早跑过去一大截，画面却一直不换；或者解码线程干脆已经退出。
         // 这两种情况下声音都照旧在放，所以重开一路画面即可，不用重新缓冲音频。
@@ -3386,8 +3451,11 @@ impl AppView {
             if self.video_error.is_empty() {
                 self.video_error = "画面接不回来了，拖动进度条可以重试".to_string();
             }
+            redraw = true;
         }
-        cx.notify();
+        if redraw {
+            cx.notify();
+        }
         cx.on_next_frame(window, |this, window, cx| this.pump_video(window, cx));
     }
 
@@ -3600,6 +3668,10 @@ impl AppView {
             .unwrap_or(false)
         {
             self.restart_video(cx);
+        }
+        // 重开之后再下发定位，保证新的一路读者也直接落到目标位置
+        if let Some(video) = self.video.as_ref() {
+            video.seek(target);
         }
         cx.notify();
     }

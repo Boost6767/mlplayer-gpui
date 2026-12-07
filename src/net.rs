@@ -894,6 +894,59 @@ pub fn download(
     fs::write(target, bytes).map_err(|error| format!("写入缓存失败：{error}"))
 }
 
+/// 流式下载到文件：边读边写，避免几十上百兆的视频整段塞进内存。
+/// 先写 `.part`，成功后再改名，失败不会留下半截文件被当成"已缓存"。
+pub fn download_to_file(
+    url: &str,
+    target: &Path,
+    ua: &str,
+    headers: &[(&str, &str)],
+) -> Result<(), String> {
+    if target.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("创建缓存目录失败：{error}"))?;
+    }
+    let response = with_headers(download_agent(ua).get(url), headers)
+        .call()
+        .map_err(|error| format!("下载失败：{error}"))?;
+    let temp = target.with_extension("part");
+    let _ = fs::remove_file(&temp);
+    let result = (|| -> Result<u64, String> {
+        let mut reader = response.into_reader();
+        let mut file =
+            fs::File::create(&temp).map_err(|error| format!("创建缓存文件失败：{error}"))?;
+        let mut buffer = vec![0u8; 256 * 1024];
+        let mut total = 0u64;
+        loop {
+            let count = reader
+                .read(&mut buffer)
+                .map_err(|error| format!("读取下载数据失败：{error}"))?;
+            if count == 0 {
+                break;
+            }
+            file.write_all(&buffer[..count])
+                .map_err(|error| format!("写入缓存失败：{error}"))?;
+            total += count as u64;
+        }
+        file.flush()
+            .map_err(|error| format!("写入缓存失败：{error}"))?;
+        Ok(total)
+    })();
+    match result {
+        Ok(0) => {
+            let _ = fs::remove_file(&temp);
+            Err("下载到的内容为空".to_string())
+        }
+        Ok(_) => fs::rename(&temp, target).map_err(|error| format!("写入缓存失败：{error}")),
+        Err(error) => {
+            let _ = fs::remove_file(&temp);
+            Err(error)
+        }
+    }
+}
+
 /// 从地址推断音频扩展名，推断不出时用 `fallback`。
 pub fn audio_ext(url: &str, fallback: &'static str) -> &'static str {
     let path = url.split('?').next().unwrap_or("");

@@ -3,6 +3,7 @@
 //! 音频优先走 DASH（`fnval=16`，体积最小），缓存下来若 rodio 解不出来
 //! （fMP4 分片解码不稳）再回退到 html5 渐进式 mp4。
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -283,13 +284,32 @@ fn fetch_progressive(
 fn fetch_progressive_urls(urls: &[String], target: &std::path::Path) -> Result<(), String> {
     let mut last = String::new();
     for url in urls {
-        match net::download(&url, target, net::UA_PC, &[("Referer", REFERER)]) {
+        match net::download_to_file(url, target, net::UA_PC, &[("Referer", REFERER)]) {
             Ok(()) => return Ok(()),
             Err(error) => last = error,
         }
     }
     let _ = std::fs::remove_file(target);
     Err(last)
+}
+
+/// 后台把整段视频拉到缓存文件，成功返回缓存路径。
+///
+/// 同一个目标只允许有一个下载在跑，避免反复进出视频页时并发下同一份。
+pub fn download_for_cache(urls: &[String], target: &std::path::Path) -> Option<PathBuf> {
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    let in_flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+    {
+        let mut in_flight = in_flight.lock().unwrap_or_else(|error| error.into_inner());
+        if target.exists() || !in_flight.insert(target.to_path_buf()) {
+            return None;
+        }
+    }
+    let result = fetch_progressive_urls(urls, target);
+    if let Ok(mut in_flight) = in_flight.lock() {
+        in_flight.remove(target);
+    }
+    result.ok().map(|_| target.to_path_buf())
 }
 
 /// 视频页播放时共用的渐进式 MP4 来源。
@@ -299,6 +319,10 @@ pub struct VideoFile {
     pub duration: f64,
     /// 实际拿到的清晰度（B 站可能因为权限降级）
     pub quality: u32,
+    /// 走网络流时附带的「整段下到缓存」计划（URL 列表 + 目标路径）。
+    /// 画面在联网播放，音频却是本地文件，网络一抖就只有画面断；
+    /// 后台把整段视频拉完再切到本地文件，才能和音频一样稳。
+    pub cache: Option<(Vec<String>, PathBuf)>,
 }
 
 /// 缓存文件名。720P 沿用老名字，之前下好的片子不会被判成"没缓存"。
@@ -328,6 +352,7 @@ pub fn resolve_video(bvid: &str, quality: u32) -> Result<VideoFile, String> {
             audio,
             duration,
             quality,
+            cache: None,
         });
     }
 
@@ -342,6 +367,7 @@ pub fn resolve_video(bvid: &str, quality: u32) -> Result<VideoFile, String> {
             audio,
             duration,
             quality: actual,
+            cache: Some((urls, target)),
         });
     }
 
@@ -351,6 +377,7 @@ pub fn resolve_video(bvid: &str, quality: u32) -> Result<VideoFile, String> {
         audio,
         duration,
         quality,
+        cache: None,
     })
 }
 

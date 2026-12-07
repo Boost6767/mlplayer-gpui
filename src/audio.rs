@@ -97,6 +97,29 @@ pub struct PlaybackState {
     pub speed: f32,
     pub generation: u64,
     pub error: String,
+    /// `position` 是在哪个时刻算出来的。读取方可以据此把位置外推到“现在”，
+    /// 否则音频线程 40ms 才刷新一次位置，画面取帧的时钟会跟着一抖一抖。
+    pub position_at: Option<Instant>,
+}
+
+impl PlaybackState {
+    /// 读取这一刻的播放位置：在 `position` 的基础上按已流逝时间和倍速外推。
+    pub fn live_position(&self) -> f64 {
+        if !self.playing || self.paused || self.finished {
+            return self.position;
+        }
+        let Some(at) = self.position_at else {
+            return self.position;
+        };
+        // 音频线程要是卡住不刷新，最多只往前外推 0.5s，别让画面一路跑飞。
+        let elapsed = at.elapsed().as_secs_f64().min(0.5);
+        let value = self.position + elapsed * self.speed.max(0.1) as f64;
+        if self.duration > 0.0 {
+            value.min(self.duration)
+        } else {
+            value
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -523,6 +546,7 @@ fn run_audio_thread(
                         speed,
                         generation,
                         error: String::new(),
+                        position_at: Some(Instant::now()),
                     };
                 }
             }
@@ -541,6 +565,7 @@ fn run_audio_thread(
                             state.playing = false;
                             state.paused = true;
                             state.position = base;
+                            state.position_at = Some(Instant::now());
                         }
                     }
                 }
@@ -558,6 +583,8 @@ fn run_audio_thread(
                         state.playing = true;
                         state.paused = false;
                         state.finished = false;
+                        state.position = base;
+                        state.position_at = Some(Instant::now());
                     }
                 }
             }
@@ -573,6 +600,7 @@ fn run_audio_thread(
                         anchor = Instant::now();
                         if let Ok(mut state) = state.lock() {
                             state.position = target;
+                            state.position_at = Some(Instant::now());
                             state.finished = false;
                         }
                     }
@@ -598,6 +626,8 @@ fn run_audio_thread(
                 }
                 if let Ok(mut state) = state.lock() {
                     state.speed = speed;
+                    state.position = base;
+                    state.position_at = Some(Instant::now());
                 }
             }
             Ok(Command::Stop) => {
@@ -662,6 +692,7 @@ fn run_audio_thread(
                     state.playing = false;
                     state.paused = true;
                     state.position = base;
+                    state.position_at = Some(Instant::now());
                 }
             }
             pending_pause = false;
@@ -677,9 +708,11 @@ fn run_audio_thread(
         if let Ok(mut state) = state.lock() {
             if !state.path.is_empty() {
                 state.position = position;
+                state.position_at = Some(Instant::now());
                 state.duration = duration;
                 if empty && !paused {
                     state.position = duration;
+                    state.position_at = Some(Instant::now());
                     state.playing = false;
                     state.paused = false;
                     state.finished = true;
