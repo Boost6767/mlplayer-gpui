@@ -175,9 +175,7 @@ impl<I: rodio::Source<Item = f32>> EqSource<I> {
     pub fn new(inner: I, gains: [f32; EQ_BANDS]) -> (Self, Arc<Mutex<[f32; EQ_BANDS]>>) {
         let sr = inner.sample_rate() as f32;
         let q = 1.414; // sqrt(2) - reasonable Q
-        let bands = core::array::from_fn(|i| {
-            PeakingBiquad::new(EQ_FREQS[i], gains[i], q, sr)
-        });
+        let bands = core::array::from_fn(|i| PeakingBiquad::new(EQ_FREQS[i], gains[i], q, sr));
         let shared = Arc::new(Mutex::new(gains));
         (
             Self {
@@ -273,7 +271,7 @@ enum Command {
 }
 
 enum PlaySource {
-    File(PathBuf),
+    File(PathBuf, f64),
     Stream(Arc<crate::net::StreamingProxy>, f64),
 }
 
@@ -309,7 +307,14 @@ impl AudioEngine {
     pub fn play_from(&self, path: PathBuf, start: f64) {
         let _ = self
             .tx
-            .send(Command::Play(PlaySource::File(path), start.max(0.0)));
+            .send(Command::Play(PlaySource::File(path, 0.0), start.max(0.0)));
+    }
+
+    pub fn play_with_duration(&self, path: PathBuf, duration: f64) {
+        let _ = self.tx.send(Command::Play(
+            PlaySource::File(path, duration.max(0.0)),
+            0.0,
+        ));
     }
 
     pub fn play_stream(&self, proxy: Arc<crate::net::StreamingProxy>, duration: f64) {
@@ -382,19 +387,19 @@ impl AudioEngine {
 
     pub fn apply_eq_preset(&mut self, preset: &str) {
         let gains: [f32; EQ_BANDS] = match preset {
-            "flat" =>      [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            "pop" =>       [-1.0, 1.0, 3.0, 4.0, 3.0, 1.0, -1.0, -1.0, 1.0, 2.0],
-            "rock" =>      [5.0, 4.0, 3.0, 1.0, -1.0, -1.0, 1.0, 3.0, 4.0, 5.0],
-            "jazz" =>      [3.0, 2.0, 1.0, 2.0, -1.0, -1.0, 0.0, 1.0, 2.0, 3.0],
+            "flat" => [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "pop" => [-1.0, 1.0, 3.0, 4.0, 3.0, 1.0, -1.0, -1.0, 1.0, 2.0],
+            "rock" => [5.0, 4.0, 3.0, 1.0, -1.0, -1.0, 1.0, 3.0, 4.0, 5.0],
+            "jazz" => [3.0, 2.0, 1.0, 2.0, -1.0, -1.0, 0.0, 1.0, 2.0, 3.0],
             "classical" => [4.0, 3.0, 2.0, 1.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0],
-            "bass" =>      [6.0, 5.0, 4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            "vocal" =>     [-2.0, -1.0, 0.0, 2.0, 5.0, 5.0, 3.0, 0.0, -1.0, -2.0],
+            "bass" => [6.0, 5.0, 4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "vocal" => [-2.0, -1.0, 0.0, 2.0, 5.0, 5.0, 3.0, 0.0, -1.0, -2.0],
             "electronic" => [4.0, 3.0, 2.0, 0.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0],
-            "hiphop" =>    [5.0, 4.0, 3.0, 1.0, -1.0, -1.0, 0.0, 2.0, 4.0, 5.0],
-            "acoustic" =>  [3.0, 2.0, 1.0, 0.0, 1.0, 2.0, 2.0, 1.0, 0.0, -1.0],
-            "metal" =>     [6.0, 4.0, 2.0, 0.0, -2.0, -2.0, 0.0, 3.0, 5.0, 6.0],
-            "night" =>     [2.0, 1.5, 1.0, 0.0, -1.0, -1.0, -0.5, 0.5, 1.5, 2.5],
-            "auto" =>      [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], // AI调音占位，实际在前端计算
+            "hiphop" => [5.0, 4.0, 3.0, 1.0, -1.0, -1.0, 0.0, 2.0, 4.0, 5.0],
+            "acoustic" => [3.0, 2.0, 1.0, 0.0, 1.0, 2.0, 2.0, 1.0, 0.0, -1.0],
+            "metal" => [6.0, 4.0, 2.0, 0.0, -2.0, -2.0, 0.0, 3.0, 5.0, 6.0],
+            "night" => [2.0, 1.5, 1.0, 0.0, -1.0, -1.0, -0.5, 0.5, 1.5, 2.5],
+            "auto" => [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], // AI调音占位，实际在前端计算
             _ => [0.0f32; EQ_BANDS],
         };
         self.set_eq(gains);
@@ -452,9 +457,9 @@ fn run_audio_thread(
                     continue;
                 };
                 let (decoder, path, fallback_duration) = match source {
-                    PlaySource::File(path) => {
+                    PlaySource::File(path, duration) => {
                         let decoder = open_decoder(&path);
-                        (decoder, path.to_string_lossy().to_string(), 0.0)
+                        (decoder, path.to_string_lossy().to_string(), duration)
                     }
                     PlaySource::Stream(proxy, duration) => {
                         let decoder = crate::mp4_audio::Mp4Audio::open_stream(proxy.clone())
@@ -477,10 +482,7 @@ fn run_audio_thread(
 
                 // Convert i16 -> f32, wrap with EQ
                 let f32_source = decoder.convert_samples::<f32>();
-                let eq_current = eq_gains
-                    .lock()
-                    .map(|g| *g)
-                    .unwrap_or([0.0f32; EQ_BANDS]);
+                let eq_current = eq_gains.lock().map(|g| *g).unwrap_or([0.0f32; EQ_BANDS]);
                 let eq_source = EqSource::new(f32_source, eq_current).0;
 
                 let new_sink = match Sink::try_new(handle) {
@@ -500,10 +502,7 @@ fn run_audio_thread(
                 new_sink.play();
                 let mut start_at = 0.0;
                 if start > 0.5 && (duration <= 0.0 || start < duration - 1.0) {
-                    if new_sink
-                        .try_seek(Duration::from_secs_f64(start))
-                        .is_ok()
-                    {
+                    if new_sink.try_seek(Duration::from_secs_f64(start)).is_ok() {
                         start_at = start;
                     }
                 }
@@ -569,10 +568,7 @@ fn run_audio_thread(
                     } else {
                         seconds
                     };
-                    if current
-                        .try_seek(Duration::from_secs_f64(target))
-                        .is_ok()
-                    {
+                    if current.try_seek(Duration::from_secs_f64(target)).is_ok() {
                         base = target;
                         anchor = Instant::now();
                         if let Ok(mut state) = state.lock() {

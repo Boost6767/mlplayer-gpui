@@ -2003,12 +2003,17 @@ impl AppView {
                             self.paused = false;
                             self.status.clear();
                             self.finish_seen = self.audio.snapshot().generation;
-                            match &file.source {
-                                crate::video::VideoSource::File(path) => {
-                                    self.audio.play(path.clone());
-                                }
-                                crate::video::VideoSource::Stream(proxy) => {
-                                    self.audio.play_stream(proxy.clone(), file.duration);
+                            if let Some(audio_path) = file.audio.as_ref() {
+                                self.audio
+                                    .play_with_duration(audio_path.clone(), file.duration);
+                            } else {
+                                match &file.source {
+                                    crate::video::VideoSource::File(path) => {
+                                        self.audio.play_with_duration(path.clone(), file.duration);
+                                    }
+                                    crate::video::VideoSource::Stream(proxy) => {
+                                        self.audio.play_stream(proxy.clone(), file.duration);
+                                    }
                                 }
                             }
                             self.video = Some(crate::video::VideoSession::open(

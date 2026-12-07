@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use rodio::Source;
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
+use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_AAC, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, Track};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
@@ -286,7 +286,11 @@ impl Mp4Audio {
 
 fn find_audio_track(tracks: &[Track]) -> Option<&Track> {
     tracks.iter().find(|track| {
-        track.codec_params.codec != CODEC_TYPE_NULL && track.codec_params.channels.is_some()
+        let params = &track.codec_params;
+        params.codec != CODEC_TYPE_NULL
+            && (params.channels.is_some()
+                || params.sample_rate.is_some()
+                || params.codec == CODEC_TYPE_AAC)
     })
 }
 
@@ -349,11 +353,10 @@ impl Source for Mp4Audio {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use symphonia::core::audio::Channels;
-    use symphonia::core::codecs::{decl_codec_type, CodecParameters, CODEC_TYPE_AAC};
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::thread;
+    use symphonia::core::codecs::{decl_codec_type, CodecParameters, CODEC_TYPE_AAC};
 
     #[test]
     fn selects_audio_track_in_video_container() {
@@ -363,10 +366,13 @@ mod tests {
 
         let mut audio_params = CodecParameters::new();
         audio_params.codec = CODEC_TYPE_AAC;
-        audio_params.channels = Some(Channels::FRONT_LEFT | Channels::FRONT_RIGHT);
+        audio_params.sample_rate = Some(44_100);
         let audio = Track::new(2, audio_params);
 
-        assert_eq!(find_audio_track(&[video, audio]).map(|track| track.id), Some(2));
+        assert_eq!(
+            find_audio_track(&[video, audio]).map(|track| track.id),
+            Some(2)
+        );
     }
 
     #[test]

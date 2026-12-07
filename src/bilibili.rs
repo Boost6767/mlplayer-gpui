@@ -168,12 +168,7 @@ pub fn subtitle_lyrics(bvid: &str) -> Result<String, String> {
     else {
         return Ok(String::new());
     };
-    let subtitle = net::get_json(
-        &abs_url(url),
-        &[],
-        net::UA_PC,
-        &[("Referer", REFERER)],
-    )?;
+    let subtitle = net::get_json(&abs_url(url), &[], net::UA_PC, &[("Referer", REFERER)])?;
     Ok(subtitle_to_lrc(&subtitle))
 }
 
@@ -272,6 +267,7 @@ fn fetch_progressive_urls(urls: &[String], target: &std::path::Path) -> Result<(
 /// 视频页播放时共用的渐进式 MP4 来源。
 pub struct VideoFile {
     pub source: crate::video::VideoSource,
+    pub audio: Option<PathBuf>,
     pub duration: f64,
 }
 
@@ -283,12 +279,14 @@ pub fn resolve_video(bvid: &str) -> Result<VideoFile, String> {
     let duration = detail["duration"].as_f64().unwrap_or(0.0);
     let dir = net::cache_dir("bilibili");
     let target = dir.join(format!("bili-{bvid}-720p.mp4"));
+    let audio = resolve_dash_audio(bvid, cid);
     let cached = std::fs::metadata(&target)
         .map(|meta| meta.len() > 0)
         .unwrap_or(false);
     if cached {
         return Ok(VideoFile {
             source: crate::video::VideoSource::File(target),
+            audio,
             duration,
         });
     }
@@ -299,6 +297,7 @@ pub fn resolve_video(bvid: &str) -> Result<VideoFile, String> {
     {
         return Ok(VideoFile {
             source: crate::video::VideoSource::Stream(Arc::new(stream)),
+            audio,
             duration,
         });
     }
@@ -306,8 +305,32 @@ pub fn resolve_video(bvid: &str) -> Result<VideoFile, String> {
     fetch_progressive_urls(&urls, &target)?;
     Ok(VideoFile {
         source: crate::video::VideoSource::File(target),
+        audio,
         duration,
     })
+}
+
+fn resolve_dash_audio(bvid: &str, cid: i64) -> Option<PathBuf> {
+    let url = dash_audio(bvid, cid)?;
+    let ext = net::audio_ext(&url, "m4s");
+    let target = net::cache_dir("bilibili").join(format!("bili-{bvid}.{ext}"));
+    let cached = std::fs::metadata(&target)
+        .map(|meta| meta.len() > 0)
+        .unwrap_or(false);
+    if cached && net::playable(&target) {
+        return Some(target);
+    }
+    if cached {
+        let _ = std::fs::remove_file(&target);
+    }
+    if net::download(&url, &target, net::UA_PC, &[("Referer", REFERER)]).is_ok()
+        && net::playable(&target)
+    {
+        Some(target)
+    } else {
+        let _ = std::fs::remove_file(&target);
+        None
+    }
 }
 
 pub fn resolve(bvid: &str, pic: &str) -> Result<Resolved, String> {
@@ -317,21 +340,14 @@ pub fn resolve(bvid: &str, pic: &str) -> Result<Resolved, String> {
         .ok_or_else(|| "B 站视频缺少 cid".to_string())?;
     let duration = detail["duration"].as_f64();
     let dir = net::cache_dir("bilibili");
-    let headers = [("Referer", REFERER)];
 
-    if let Some(url) = dash_audio(bvid, cid) {
-        let ext = net::audio_ext(&url, "m4s");
-        let target = dir.join(format!("bili-{bvid}.{ext}"));
-        if net::download(&url, &target, net::UA_PC, &headers).is_ok() && net::playable(&target) {
-            let cover = net::cache_cover(pic, "bilibili", &format!("bili-{bvid}"), net::UA_PC, &[]);
-            return Ok(Resolved {
-                audio: target,
-                cover,
-                duration,
-            });
-        }
-        // 解不出来就清掉，免得下次直接命中坏缓存
-        let _ = std::fs::remove_file(&target);
+    if let Some(audio) = resolve_dash_audio(bvid, cid) {
+        let cover = net::cache_cover(pic, "bilibili", &format!("bili-{bvid}"), net::UA_PC, &[]);
+        return Ok(Resolved {
+            audio,
+            cover,
+            duration,
+        });
     }
 
     let target = dir.join(format!("bili-{bvid}-720p.mp4"));
