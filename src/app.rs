@@ -570,6 +570,10 @@ pub struct AppView {
     media_playing: bool,
     /// 播放页歌词列表的滚动句柄
     lyric_scroll: ScrollHandle,
+    wall_scroll: ScrollHandle,
+    wall_film_scroll: ScrollHandle,
+    wall_auto_scroll_selection: Option<(String, u8)>,
+    wall_style_generation: u64,
     last_active_line: Option<usize>,
     /// 每次发起居中都会自增，异步动画靠它判断自己是否已经过期
     lyric_scroll_generation: u64,
@@ -582,6 +586,9 @@ pub struct AppView {
     bg_gray_slider: Entity<SliderState>,
     /// 后台生成背景图的任务
     bg_task: Option<mpsc::Receiver<Option<String>>>,
+    mosaic_bg_task: Option<mpsc::Receiver<Option<String>>>,
+    mosaic_bg_source: String,
+    mosaic_bg_image: String,
     /// 上次写盘时的播放进度，避免 200ms 一次频繁保存
     saved_position: f64,
     // --- 全局热键 ---
@@ -881,6 +888,10 @@ impl AppView {
             media_key: None,
             media_playing: false,
             lyric_scroll: ScrollHandle::new(),
+            wall_scroll: ScrollHandle::new(),
+            wall_film_scroll: ScrollHandle::new(),
+            wall_auto_scroll_selection: None,
+            wall_style_generation: 0,
             last_active_line: None,
             lyric_scroll_generation: 0,
             eq_open: false,
@@ -890,6 +901,9 @@ impl AppView {
             bg_mask_slider,
             bg_gray_slider,
             bg_task: None,
+            mosaic_bg_task: None,
+            mosaic_bg_source: String::new(),
+            mosaic_bg_image: String::new(),
             saved_position: 0.0,
             hotkeys: None,
             recording_hotkey: None,
@@ -999,6 +1013,22 @@ impl AppView {
                 }
             }
         }
+        if let Some(rx) = self.mosaic_bg_task.take() {
+            match rx.try_recv() {
+                Ok(Some(path)) => {
+                    self.mosaic_bg_image = path;
+                    changed = true;
+                }
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.mosaic_bg_image.clear();
+                    self.status = "封面墙背景模糊生成失败，使用原背景".to_string();
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.mosaic_bg_task = Some(rx);
+                }
+            }
+        }
         let snapshot = self.audio.snapshot();
         let live_position = snapshot.live_position();
         if !snapshot.path.is_empty() {
@@ -1103,6 +1133,9 @@ impl AppView {
         if self.page != page {
             self.last_active_line = None;
             self.cancel_lyric_scroll_animation();
+            if page != Page::Wall {
+                self.wall_auto_scroll_selection = None;
+            }
         }
         // 离开视频页就关掉解码线程，画面不再占用内存
         if page != Page::BiliVideo && self.page == Page::BiliVideo {
@@ -1193,6 +1226,43 @@ impl AppView {
         cx.notify();
     }
 
+    fn mosaic_wall_background(&mut self) -> Option<String> {
+        let source = if !self.data.settings.wall_bg.is_empty() {
+            Some(self.data.settings.wall_bg.clone())
+        } else if !self.data.settings.bg_source.is_empty() {
+            Some(self.data.settings.bg_source.clone())
+        } else {
+            self.current_song()
+                .and_then(|song| song.cover.clone())
+                .or_else(|| {
+                    self.data
+                        .recent_songs(1000)
+                        .into_iter()
+                        .find_map(|song| song.cover.clone())
+                })
+                .or_else(|| self.data.songs.iter().find_map(|song| song.cover.clone()))
+        }?;
+
+        if self.mosaic_bg_source == source {
+            return if self.mosaic_bg_image.is_empty() {
+                None
+            } else {
+                Some(self.mosaic_bg_image.clone())
+            };
+        }
+
+        self.mosaic_bg_source = source.clone();
+        self.mosaic_bg_image.clear();
+        let (tx, rx) = mpsc::channel();
+        self.mosaic_bg_task = Some(rx);
+        std::thread::spawn(move || {
+            let path = crate::data::prepare_background(std::path::Path::new(&source), 0.78, 0.0)
+                .map(|path| path.to_string_lossy().into_owned());
+            let _ = tx.send(path);
+        });
+        None
+    }
+
     fn pick_background(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let Some(file) = rfd::AsyncFileDialog::new()
@@ -1256,7 +1326,11 @@ impl AppView {
     }
 
     fn set_wall_style(&mut self, style: u8, cx: &mut Context<Self>) {
-        self.data.settings.wall_style = style.min(2);
+        let style = style.min(2);
+        if self.data.settings.wall_style != style {
+            self.wall_style_generation = self.wall_style_generation.wrapping_add(1);
+        }
+        self.data.settings.wall_style = style;
         self.data.save();
         let label = match self.data.settings.wall_style {
             1 => "海报墙",
@@ -1607,7 +1681,7 @@ impl AppView {
             self.pending_cloud_key = None;
             self.audio.play_from(PathBuf::from(&song.path), start);
         }
-        self.data.push_recent(&key);
+        self.data.push_recent(&song);
         self.data.save();
         cx.notify();
     }
@@ -1618,6 +1692,12 @@ impl AppView {
             .or_else(|| self.cloud_songs.iter().find(|song| song.path == key))
             .or_else(|| self.ne_play_history.iter().find(|song| song.path == key))
             .or_else(|| self.ne_liked_tracks.iter().find(|song| song.path == key))
+            .or_else(|| {
+                self.data
+                    .recent
+                    .iter()
+                    .find_map(|row| (row.path == key).then_some(row.song.as_ref()).flatten())
+            })
     }
 
     fn spawn_cloud_resolve(&self, song: &Song) {
@@ -2109,6 +2189,17 @@ impl AppView {
                             self.paused = false;
                             self.status.clear();
                             self.finish_seen = self.audio.snapshot().generation;
+                            if let Some(mut song) = self.song_by_key(&key).cloned() {
+                                song.local = Some(resolved.audio.clone());
+                                if resolved.cover.is_some() {
+                                    song.cover = resolved.cover.clone();
+                                }
+                                if song.lyric.trim().is_empty() {
+                                    song.lyric = resolved.lyric.clone();
+                                }
+                                self.data.push_recent(&song);
+                                self.data.save();
+                            }
                             self.audio.play(PathBuf::from(&resolved.audio));
                         }
                     }
@@ -3888,10 +3979,23 @@ impl AppView {
     }
 
     fn top_artist(&self) -> Option<String> {
-        self.data
-            .artists()
+        let today = chrono::Local::now().date_naive();
+        let mut counts = BTreeMap::<String, usize>::new();
+        for row in &self.data.recent {
+            let Some(time) = chrono::Local.timestamp_opt(row.at, 0).single() else {
+                continue;
+            };
+            let diff = (today - time.date_naive()).num_days();
+            if !(0..7).contains(&diff) {
+                continue;
+            }
+            if let Some(song) = self.data.song(&row.path).or(row.song.as_ref()) {
+                *counts.entry(song.artist.clone()).or_default() += 1;
+            }
+        }
+        counts
             .into_iter()
-            .max_by_key(|(_, songs)| songs.len())
+            .max_by_key(|(_, count)| *count)
             .map(|(artist, _)| artist)
     }
 
@@ -5697,20 +5801,9 @@ impl AppView {
     }
 
     fn render_home_stats(&self, cx: &mut Context<Self>) -> AnyElement {
-        let count = self.data.songs.len();
-        let total_secs: f64 = self
-            .data
-            .songs
-            .iter()
-            .map(|song| song.duration.max(0.0))
-            .sum();
-        let duration_text = if total_secs >= 3600.0 {
-            format!("{:.1} 小时", total_secs / 3600.0)
-        } else {
-            format!("{} 分钟", (total_secs / 60.0).floor() as u64)
-        };
-        let artist_count = self.data.artists().len();
-        let album_count = self.data.albums().len();
+        let weekly_plays: u32 = self.weekly_counts().iter().sum();
+        let recent_songs = self.data.recent_songs(1000).len();
+        let top_artist = self.top_artist().unwrap_or_else(|| "暂无".to_string());
         div()
             .w_full()
             .flex()
@@ -5730,17 +5823,21 @@ impl AppView {
                     .w_full()
                     .flex()
                     .gap(px(10.0))
-                    .child(self.metric("总歌曲数", format!("{} 首", count), "本地曲库"))
-                    .child(self.metric("总时长", duration_text, "全部歌曲"))
                     .child(self.metric(
-                        "歌手数",
-                        format!("{} 位", artist_count),
-                        "去重统计",
+                        "本周播放",
+                        format!("{weekly_plays} 次"),
+                        "近 7 天",
                     ))
                     .child(self.metric(
-                        "专辑数",
-                        format!("{} 张", album_count),
-                        "去重统计",
+                        "最近听过",
+                        format!("{recent_songs} 首"),
+                        "不重复曲目",
+                    ))
+                    .child(self.metric("常听歌手", top_artist, "近 7 天"))
+                    .child(self.metric(
+                        "本地曲库",
+                        format!("{} 首", self.data.songs.len()),
+                        "已扫描歌曲",
                     )),
             )
             .into_any_element()
@@ -6005,12 +6102,17 @@ impl AppView {
             .into_any_element()
     }
 
-    fn render_wall(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_wall(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(self.data.settings.accent);
-        // 队列为空时退化为本地曲库封面墙，避免页面空转
-        let from_queue = !self.queue.is_empty();
-        let keys = if from_queue {
-            self.queue.clone()
+        let recent_keys = self
+            .data
+            .recent_songs(1000)
+            .into_iter()
+            .map(|song| song.path.clone())
+            .collect::<Vec<_>>();
+        let from_history = !recent_keys.is_empty();
+        let keys = if from_history {
+            recent_keys
         } else {
             self.data
                 .songs
@@ -6018,13 +6120,36 @@ impl AppView {
                 .map(|song| song.path.clone())
                 .collect::<Vec<_>>()
         };
-        let songs = keys
-            .iter()
-            .filter_map(|key| self.data.song(key))
-            .collect::<Vec<_>>();
-        let count = songs.len();
         let style = self.data.settings.wall_style.min(2);
         let current = self.current_key.clone();
+        let selection = current
+            .as_ref()
+            .filter(|key| keys.iter().any(|song_key| song_key == *key))
+            .map(|key| (key.clone(), style));
+        let should_center = selection.is_some()
+            && self.wall_auto_scroll_selection.as_ref() != selection.as_ref();
+        let mut vertical_anchor = None;
+        let mut horizontal_anchor = None;
+        if should_center {
+            if let Some(selection) = selection {
+                let anchor = ScrollAnchor::for_handle(self.wall_scroll.clone());
+                anchor.scroll_to(window, cx);
+                vertical_anchor = Some(anchor);
+                if style == 2 {
+                    let anchor = ScrollAnchor::for_handle(self.wall_film_scroll.clone());
+                    anchor.scroll_to(window, cx);
+                    horizontal_anchor = Some(anchor);
+                }
+                self.wall_auto_scroll_selection = Some(selection);
+            }
+        }
+        let viewport_height = self.wall_scroll.bounds().size.height;
+        let viewport_width = self.wall_scroll.bounds().size.width;
+        let songs = keys
+            .iter()
+            .filter_map(|key| self.song_by_key(key))
+            .collect::<Vec<_>>();
+        let count = songs.len();
 
         let mut chips = Vec::new();
         for (index, label) in ["马赛克", "海报", "胶片"].iter().enumerate() {
@@ -6069,14 +6194,14 @@ impl AppView {
                             .text_size(px(17.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(p.text)
-                            .child(if from_queue { "播放列表" } else { "音乐墙" }),
+                            .child("音乐墙"),
                     )
                     .child(
                         div()
                             .text_size(px(11.0))
                             .text_color(p.muted)
-                            .child(if from_queue {
-                                format!("{count} 首")
+                            .child(if from_history {
+                                format!("{count} 首 · 最近播放")
                             } else {
                                 format!("{count} 首 · 本地曲库")
                             }),
@@ -6088,18 +6213,15 @@ impl AppView {
                     .items_center()
                     .gap(px(6.0))
                     .children(chips)
-                    .child(self.setting_action_button("wall-play-all", "播放全部", cx, |this, cx| {
-                        let queue = if this.queue.is_empty() {
-                            this.data
-                                .songs
-                                .iter()
-                                .map(|song| song.path.clone())
-                                .collect::<Vec<_>>()
-                        } else {
-                            this.queue.clone()
-                        };
-                        this.play_keys(queue, cx)
-                    })),
+                    .child(self.setting_action_button(
+                        "wall-play-all",
+                        "播放全部",
+                        cx,
+                        {
+                            let queue = keys.clone();
+                            move |this, cx| this.play_keys(queue.clone(), cx)
+                        },
+                    )),
             );
 
         let body = if songs.is_empty() {
@@ -6109,11 +6231,46 @@ impl AppView {
             )
         } else {
             match style {
-                1 => self.wall_posters(&songs, &keys, &current, cx),
-                2 => self.wall_film(&songs, &keys, &current, cx),
-                _ => self.wall_mosaic(&songs, &keys, &current, cx),
+                1 => self.wall_posters(
+                    &songs,
+                    &keys,
+                    &current,
+                    vertical_anchor.as_ref(),
+                    viewport_height,
+                    cx,
+                ),
+                2 => self.wall_film(
+                    &songs,
+                    &keys,
+                    &current,
+                    vertical_anchor.as_ref(),
+                    horizontal_anchor.as_ref(),
+                    viewport_height,
+                    viewport_width,
+                    cx,
+                ),
+                _ => self.wall_mosaic(
+                    &songs,
+                    &keys,
+                    &current,
+                    vertical_anchor.as_ref(),
+                    viewport_height,
+                    cx,
+                ),
             }
         };
+        let body = div()
+            .id(format!("wall-transition-{}", self.wall_style_generation))
+            .w_full()
+            .child(body)
+            .with_animation(
+                format!("wall-fade-{}", self.wall_style_generation),
+                Animation::new(Duration::from_millis(220))
+                    .with_easing(|t| 1.0 - (1.0 - t).powi(3))
+                    .with_max_fps(30.0),
+                |element, progress| element.opacity(0.82 + 0.18 * progress),
+            )
+            .into_any_element();
 
         div()
             .w_full()
@@ -6131,6 +6288,8 @@ impl AppView {
         songs: &[&Song],
         queue: &[String],
         current: &Option<String>,
+        scroll_anchor: Option<&ScrollAnchor>,
+        viewport_height: Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = palette(self.data.settings.accent);
@@ -6139,54 +6298,63 @@ impl AppView {
             let active = current.as_deref() == Some(song.path.as_str());
             let key = song.path.clone();
             let row = queue.to_vec();
+            let size = [116.0, 144.0, 188.0, 128.0, 160.0, 116.0, 136.0, 176.0]
+                [index % 8];
+            let mut cover = div()
+                .relative()
+                .w(px(size))
+                .h(px(size))
+                .child(self.cover(Some(song), size))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .w(px(size))
+                        .h(px(size))
+                        .rounded(px(10.0))
+                        .border(px(if active { 2.0 } else { 1.0 }))
+                        .border_color(if active {
+                            p.accent
+                        } else {
+                            rgba(0xFFFFFF12)
+                        }),
+                );
+            if active {
+                if let Some(anchor) = scroll_anchor {
+                    cover = cover.child(
+                        div()
+                            .id(format!("wall-mosaic-anchor-{index}"))
+                            .absolute()
+                            .top(px(size / 2.0) - viewport_height / 2.0)
+                            .left(px(0.0))
+                            .w(px(0.0))
+                            .h(px(0.0))
+                            .anchor_scroll(Some(anchor.clone())),
+                    );
+                }
+            }
             tiles.push(
                 div()
                     .id(format!("mosaic-tile-{index}"))
-                    .w(px(126.0))
+                    .w(px(size))
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.play_key(key.clone(), row.clone(), cx)
                     }))
-                    .child(
-                        div()
-                            .relative()
-                            .w(px(126.0))
-                            .h(px(126.0))
-                            .child(self.cover(Some(song), 126.0))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top(px(0.0))
-                                    .left(px(0.0))
-                                    .w(px(126.0))
-                                    .h(px(126.0))
-                                    .rounded(px(10.0))
-                                    .border(px(if active { 2.0 } else { 1.0 }))
-                                    .border_color(if active { p.accent } else { rgba(0xFFFFFF12) }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(if active { p.accent } else { p.text })
-                            .child(ellipsis(&song.title, 12)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(9.5))
-                            .text_color(p.muted)
-                            .child(ellipsis(&song.artist, 14)),
-                    ),
+                    .child(cover)
             );
         }
         div()
             .w_full()
             .flex()
             .flex_wrap()
-            .gap(px(14.0))
+            .items_center()
+            .justify_center()
+            .gap(px(12.0))
             .children(tiles)
             .into_any_element()
     }
@@ -6197,6 +6365,8 @@ impl AppView {
         songs: &[&Song],
         queue: &[String],
         current: &Option<String>,
+        scroll_anchor: Option<&ScrollAnchor>,
+        viewport_height: Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = palette(self.data.settings.accent);
@@ -6205,6 +6375,82 @@ impl AppView {
             let active = current.as_deref() == Some(song.path.as_str());
             let key = song.path.clone();
             let row = queue.to_vec();
+            let mut poster = div()
+                .relative()
+                .w(px(152.0))
+                .h(px(204.0))
+                .child(if let Some(cover) = song.cover.clone() {
+                    img(PathBuf::from(cover))
+                        .w(px(152.0))
+                        .h(px(204.0))
+                        .rounded(px(12.0))
+                        .object_fit(ObjectFit::Cover)
+                        .into_any_element()
+                } else {
+                    div()
+                        .w(px(152.0))
+                        .h(px(204.0))
+                        .rounded(px(12.0))
+                        .bg(cover_color(&song.path))
+                        .into_any_element()
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .bottom(px(0.0))
+                        .left(px(0.0))
+                        .w(px(152.0))
+                        .px(px(9.0))
+                        .pt(px(22.0))
+                        .pb(px(8.0))
+                        .rounded_b(px(12.0))
+                        .bg(rgba(0x00000099))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgba(0xFFFFFFEC))
+                                .child(ellipsis(&song.title, 11)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.0))
+                                .text_color(rgba(0xFFFFFFA8))
+                                .child(ellipsis(&song.artist, 13)),
+                        ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .w(px(152.0))
+                        .h(px(204.0))
+                        .rounded(px(12.0))
+                        .border(px(if active { 2.0 } else { 1.0 }))
+                        .border_color(if active {
+                            p.accent
+                        } else {
+                            rgba(0xFFFFFF10)
+                        }),
+                );
+            if active {
+                if let Some(anchor) = scroll_anchor {
+                    poster = poster.child(
+                        div()
+                            .id(format!("wall-poster-anchor-{index}"))
+                            .absolute()
+                            .top(px(102.0) - viewport_height / 2.0)
+                            .left(px(0.0))
+                            .w(px(0.0))
+                            .h(px(0.0))
+                            .anchor_scroll(Some(anchor.clone())),
+                    );
+                }
+            }
             cards.push(
                 div()
                     .id(format!("poster-card-{index}"))
@@ -6217,72 +6463,15 @@ impl AppView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.play_key(key.clone(), row.clone(), cx)
                     }))
-                    .child(
-                        div()
-                            .relative()
-                            .w(px(152.0))
-                            .h(px(204.0))
-                            .child(if let Some(cover) = song.cover.clone() {
-                                img(PathBuf::from(cover))
-                                    .w(px(152.0))
-                                    .h(px(204.0))
-                                    .rounded(px(12.0))
-                                    .object_fit(ObjectFit::Cover)
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .w(px(152.0))
-                                    .h(px(204.0))
-                                    .rounded(px(12.0))
-                                    .bg(cover_color(&song.path))
-                                    .into_any_element()
-                            })
-                            .child(
-                                div()
-                                    .absolute()
-                                    .bottom(px(0.0))
-                                    .left(px(0.0))
-                                    .w(px(152.0))
-                                    .px(px(9.0))
-                                    .pt(px(22.0))
-                                    .pb(px(8.0))
-                                    .rounded_b(px(12.0))
-                                    .bg(rgba(0x00000099))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgba(0xFFFFFFEC))
-                                            .child(ellipsis(&song.title, 11)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(9.0))
-                                            .text_color(rgba(0xFFFFFFA8))
-                                            .child(ellipsis(&song.artist, 13)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top(px(0.0))
-                                    .left(px(0.0))
-                                    .w(px(152.0))
-                                    .h(px(204.0))
-                                    .rounded(px(12.0))
-                                    .border(px(if active { 2.0 } else { 1.0 }))
-                                    .border_color(if active { p.accent } else { rgba(0xFFFFFF10) }),
-                            ),
-                    ),
+                    .child(poster),
             );
         }
         div()
             .w_full()
             .flex()
             .flex_wrap()
+            .items_center()
+            .justify_center()
             .gap(px(14.0))
             .children(cards)
             .into_any_element()
@@ -6294,6 +6483,10 @@ impl AppView {
         songs: &[&Song],
         queue: &[String],
         current: &Option<String>,
+        vertical_anchor: Option<&ScrollAnchor>,
+        horizontal_anchor: Option<&ScrollAnchor>,
+        viewport_height: Pixels,
+        viewport_width: Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = palette(self.data.settings.accent);
@@ -6302,41 +6495,60 @@ impl AppView {
             let active = current.as_deref() == Some(song.path.as_str());
             let key = song.path.clone();
             let row = queue.to_vec();
+            let mut cover = div()
+                .relative()
+                .w(px(174.0))
+                .h(px(144.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(self.cover(Some(song), 138.0));
+            if active {
+                if let Some(anchor) = vertical_anchor {
+                    cover = cover.child(
+                        div()
+                            .id(format!("wall-film-v-anchor-{index}"))
+                            .absolute()
+                            .top(px(72.0) - viewport_height / 2.0)
+                            .left(px(0.0))
+                            .w(px(0.0))
+                            .h(px(0.0))
+                            .anchor_scroll(Some(anchor.clone())),
+                    );
+                }
+                if let Some(anchor) = horizontal_anchor {
+                    cover = cover.child(
+                        div()
+                            .id(format!("wall-film-h-anchor-{index}"))
+                            .absolute()
+                            .top(px(0.0))
+                            .left(px(87.0) - viewport_width / 2.0)
+                            .w(px(0.0))
+                            .h(px(0.0))
+                            .anchor_scroll(Some(anchor.clone())),
+                    );
+                }
+            }
             frames.push(
                 div()
                     .id(format!("film-frame-{index}"))
-                    .w(px(132.0))
+                    .w(px(190.0))
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap(px(5.0))
-                    .p(px(6.0))
+                    .items_center()
+                    .gap(px(8.0))
+                    .p(px(8.0))
                     .rounded(px(6.0))
                     .bg(rgba(0xFFFFFF08))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.play_key(key.clone(), row.clone(), cx)
                     }))
+                    .child(cover)
                     .child(
                         div()
-                            .relative()
-                            .w(px(120.0))
-                            .h(px(96.0))
-                            .child(self.cover(Some(song), 96.0))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top(px(0.0))
-                                    .left(px(0.0))
-                                    .w(px(120.0))
-                                    .h(px(96.0))
-                                    .rounded(px(8.0))
-                                    .border(px(if active { 2.0 } else { 0.0 }))
-                                    .border_color(p.accent),
-                            ),
-                    )
-                    .child(
-                        div()
+                            .w_full()
                             .flex()
                             .items_center()
                             .justify_between()
@@ -6381,8 +6593,6 @@ impl AppView {
             .p(px(10.0))
             .rounded(px(14.0))
             .bg(rgba(0x0B0C12F2))
-            .border(px(1.0))
-            .border_color(p.border)
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -6392,8 +6602,10 @@ impl AppView {
                     .id("film-strip")
                     .w_full()
                     .flex()
+                    .items_center()
                     .gap(px(10.0))
                     .overflow_x_scroll()
+                    .track_scroll(&self.wall_film_scroll)
                     .children(frames),
             )
             .child(holes())
@@ -10958,10 +11170,10 @@ impl AppView {
             .into_any_element()
     }
 
-    fn page_content(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn page_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match self.page {
             Page::Home => self.render_home(cx),
-            Page::Wall => self.render_wall(cx),
+            Page::Wall => self.render_wall(window, cx),
             Page::Search => self.render_search(cx),
             Page::Liked => self.render_liked(cx),
             Page::Local => self.render_local(cx),
@@ -11374,12 +11586,19 @@ impl Render for AppView {
         }
         let status = self.status.clone();
 
+        let mosaic_wall =
+            self.page == Page::Wall && self.data.settings.wall_style.min(2) == 0;
         // 背景图：音乐墙可单独指定壁纸，其余页面用全局背景
-        let bg_source = if self.page == Page::Wall && !self.data.settings.wall_bg.is_empty() {
+        let mut bg_source = if self.page == Page::Wall && !self.data.settings.wall_bg.is_empty() {
             self.data.settings.wall_bg.clone()
         } else {
             self.data.settings.bg_image.clone()
         };
+        if mosaic_wall {
+            if let Some(path) = self.mosaic_wall_background() {
+                bg_source = path;
+            }
+        }
 
         let mut root = div()
             .w_full()
@@ -11403,7 +11622,14 @@ impl Render for AppView {
                             .object_fit(ObjectFit::Cover),
                     ),
             );
-            let mask = (self.data.settings.bg_mask.clamp(0.0, 1.0) * 255.0).round() as u32;
+        }
+        if !bg_source.is_empty() || mosaic_wall {
+            let mask_strength = if mosaic_wall {
+                self.data.settings.bg_mask.clamp(0.0, 1.0).max(0.58)
+            } else {
+                self.data.settings.bg_mask.clamp(0.0, 1.0)
+            };
+            let mask = (mask_strength * 255.0).round() as u32;
             root = root.child(
                 div()
                     .absolute()
@@ -11425,7 +11651,7 @@ impl Render for AppView {
                     .h(px(560.0))
                     .rounded_full()
                     .bg(p.accent_dim)
-                    .opacity(0.32),
+                    .opacity(if mosaic_wall { 0.12 } else { 0.32 }),
             )
             .child(
                 div()
@@ -11435,7 +11661,8 @@ impl Render for AppView {
                     .w(px(560.0))
                     .h(px(560.0))
                     .rounded_full()
-                    .bg(rgba(0x48849612)),
+                    .bg(rgba(0x48849612))
+                    .opacity(if mosaic_wall { 0.25 } else { 1.0 }),
             );
 
         if self.page == Page::BiliVideo {
@@ -11537,6 +11764,7 @@ impl Render for AppView {
                                             .w_full()
                                             .h_full()
                                             .overflow_y_scroll()
+                                            .track_scroll(&self.wall_scroll)
                                             .p(px(24.0))
                                             .child(content),
                                     )

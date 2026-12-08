@@ -56,6 +56,8 @@ pub struct Playlist {
 pub struct RecentPlay {
     pub path: String,
     pub at: i64,
+    #[serde(default)]
+    pub song: Option<Song>,
 }
 
 fn default_auto_scroll() -> bool {
@@ -262,25 +264,38 @@ impl AppData {
 
     pub fn recent_songs(&self, limit: usize) -> Vec<&Song> {
         let mut rows = self.recent.iter().collect::<Vec<_>>();
-        rows.sort_by_key(|row| -row.at);
+        rows.sort_by_key(|row| std::cmp::Reverse(row.at));
+        let mut seen = BTreeSet::new();
         rows.into_iter()
-            .filter_map(|row| self.song(&row.path))
+            .filter_map(|row| {
+                if !seen.insert(row.path.as_str()) {
+                    return None;
+                }
+                self.song(&row.path).or(row.song.as_ref())
+            })
             .take(limit)
             .collect()
     }
 
-    pub fn push_recent(&mut self, key: &str) {
+    pub fn push_recent(&mut self, song: &Song) {
         let now = now_secs();
-        self.recent.retain(|row| row.path != key);
+        let snapshot = if song.source == "local" {
+            None
+        } else {
+            let mut snapshot = song.clone();
+            snapshot.lyric.clear();
+            Some(snapshot)
+        };
         self.recent.insert(
             0,
             RecentPlay {
-                path: key.to_string(),
+                path: song.path.clone(),
                 at: now,
+                song: snapshot,
             },
         );
-        if self.recent.len() > 200 {
-            self.recent.truncate(200);
+        if self.recent.len() > 1000 {
+            self.recent.truncate(1000);
         }
     }
 
@@ -902,5 +917,30 @@ mod tests {
 
         assert_eq!(data.search_playlists("night drive").len(), 1);
         assert!(data.search_playlists("night chill").is_empty());
+    }
+
+    #[test]
+    fn recent_history_counts_repeated_plays_but_lists_each_song_once() {
+        let mut cloud_song = song("Blue Hour", "The Midnight", "Endless Summer");
+        cloud_song.path = "netease://123".to_string();
+        cloud_song.source = "netease".to_string();
+        let mut data = AppData::default();
+
+        data.push_recent(&cloud_song);
+        data.push_recent(&cloud_song);
+
+        assert_eq!(data.recent.len(), 2);
+        let recent = data.recent_songs(10);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].path, cloud_song.path);
+        assert_eq!(recent[0].title, cloud_song.title);
+    }
+
+    #[test]
+    fn recent_history_loads_without_song_snapshots() {
+        let recent: RecentPlay =
+            serde_json::from_value(serde_json::json!({ "path": "old.mp3", "at": 1 })).unwrap();
+
+        assert!(recent.song.is_none());
     }
 }
