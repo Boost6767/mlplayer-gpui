@@ -399,3 +399,26 @@ FodyWeavers.xsd
 
 # JetBrains Rider
 *.sln.iml
+
+# ============================================================
+# Rust / Cargo
+# ============================================================
+# 构建产物。注意 target 在本机是符号链接（指向 D:\Dev\rust-target\...），
+# 所以这里不写结尾斜杠，链接本身和目录内容都能被忽略。
+/target
+
+# rust-analyzer / cargo 的增量与缓存
+**/*.rs.bk
+*.pdb
+*.d
+
+# cargo-nextest / insta 等工具的本地产物
+.nextest/
+*.snap.new
+
+# 本地环境变量（可能含密钥）
+.env
+.env.local
+
+# RustRover / IntelliJ 工程文件
+.idea/
